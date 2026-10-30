@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      启动窗口底色。必须和 ui/theme/Theme.kt 的 WindowBgLight 一致，
+      否则进入 App 的第一帧会看到一次轻微跳色（之前是 #F6F2EA vs #F7F3EC）。
+    -->
+    <color name="ink_paper">#F7F3EC</color>
+    <color name="ic_launcher_background">#2C2622</color>
+</resources>

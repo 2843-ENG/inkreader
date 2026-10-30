@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.InkReader" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/ink_paper</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+
+    <!--
+        阅读页：窗口底色会在 ReaderActivity.onCreate 里按纸张色动态覆盖，
+        这里给一个与纸白同值的兜底，避免「夜间闪白 / 纸白闪黑」两个方向的错色。
+    -->
+    <style name="Theme.InkReader.Reader" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/ink_paper</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+</resources>

@@ -1,0 +1,23 @@
+# Gradle 缓存
+.gradle/
+
+# Kotlin 缓存
+.kotlin/
+
+# 构建生成文件
+**/build/
+
+# 本地 Android SDK 路径
+local.properties
+
+# 签名密钥
+keystore/
+*.jks
+*.keystore
+
+# Android Studio 本地文件
+.idea/
+.externalNativeBuild/
+.cxx/
+# WorkBuddy 本地工作区数据
+.workbuddy-ai/
