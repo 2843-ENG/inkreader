@@ -35,6 +35,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.inkreader.app.InkApp
 import com.inkreader.app.data.db.BookEntity
 import com.inkreader.app.data.db.BookmarkEntity
+import com.inkreader.app.tts.ReadAloudManager
+import com.inkreader.app.tts.ReadAloudService
 import com.inkreader.app.data.repo.AppThemeMode
 import com.inkreader.app.data.repo.ReaderSettings
 import com.inkreader.app.data.repo.ReaderThemes
@@ -50,6 +52,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -68,6 +72,7 @@ class ReaderActivity : ComponentActivity() {
     internal var settingsState by mutableStateOf(ReaderSettings())
     internal var menuVisible by mutableStateOf(false)
     internal var panel by mutableStateOf(ReaderPanel.None)
+    internal var showTtsSettings by mutableStateOf(false)
     internal var percentState by mutableStateOf(0f)
     internal var chapterState by mutableStateOf("")
     internal var pageState by mutableStateOf("")
@@ -76,6 +81,12 @@ class ReaderActivity : ComponentActivity() {
     internal var brightness by mutableStateOf(0.5f)
     internal var bookmarks by mutableStateOf<List<BookmarkEntity>>(emptyList())
     internal var loadingState by mutableStateOf(true)
+
+    /** 朗读管理器（应用级单例）。 */
+    private val readAloud: ReadAloudManager get() = ReadAloudManager.get(this)
+
+    /** 朗读悬浮控制条是否显示。 */
+    internal var readAloudVisible by mutableStateOf(false)
 
     /** 阅读页的界面明暗：深色纸张强制深色；浅色纸张跟随「应用外观」。 */
     internal var darkUi by mutableStateOf(false)
@@ -154,6 +165,7 @@ class ReaderActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    showTtsSettings -> showTtsSettings = false
                     panel != ReaderPanel.None -> panel = ReaderPanel.None
                     menuVisible -> menuVisible = false
                     else -> finish()
@@ -311,6 +323,12 @@ class ReaderActivity : ComponentActivity() {
         }
 
         view.addJavascriptInterface(JsBridge(), "InkNative")
+        // 朗读段落高亮：把当前朗读的文本同步到阅读器页面变红
+        readAloud.onSpeakingText = { text ->
+            val arg = if (text == null) "null" else JSONObject.quote(text)
+            js("window.InkReader && window.InkReader.setSpeakingText && " +
+                "window.InkReader.setSpeakingText($arg)")
+        }
 
         view.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -583,6 +601,19 @@ class ReaderActivity : ComponentActivity() {
             val book = currentBook ?: return null
             return TxtStore.chunkJson(book.id, index)
         }
+
+        /** JS 侧把「当前页文本」交给原生朗读（供未来的选中朗读调用）。 */
+        @JavascriptInterface
+        fun speakVisibleText(json: String) {
+            runOnUiThread {
+                runCatching {
+                    val o = JSONObject(json)
+                    val text = o.optString("text", "")
+                    val title = o.optString("title", "")
+                    if (text.isNotBlank()) startReadAloud(text, title)
+                }
+            }
+        }
     }
 
     private fun parseToc(json: String): List<TocEntry> {
@@ -757,6 +788,81 @@ class ReaderActivity : ComponentActivity() {
         }
     }
 
+    // ---------------- 语音朗读 ----------------
+
+    /** 朗读当前页：从 WebView 抽取可见文本后交给朗读管理器。 */
+    internal fun readCurrentPage() {
+        js(
+            "var d = window.InkReader.getVisibleText();" +
+                "if (d && window.InkNative) window.InkNative.speakVisibleText(d);"
+        )
+    }
+
+    private var lastReadPageText = ""
+
+    /**
+     * 点击「朗读」按钮：正在朗读（含暂停）时只调出控件面板，不打断；
+     * 没在朗读才从头朗读当前页。
+     */
+    internal fun onReadAloudButton() {
+        openPanel(ReaderPanel.ReadAloud)
+        if (!readAloud.isActive) readCurrentPage()
+    }
+
+    internal fun startReadAloud(text: String, title: String) {
+        lastReadPageText = text
+        readAloud.start(
+            text = text,
+            title = title.ifBlank { bookState?.title.orEmpty() },
+            nextPage = { nextPageForRead() },
+        )
+        readAloudVisible = true
+        ReadAloudService.start(this)
+    }
+
+    /**
+     * 连续朗读用：翻到下一页并返回该页文本。
+     * 翻页在 UI 线程执行，随后用 JS 取当前可见文本；到书尾返回 null。
+     */
+    private suspend fun nextPageForRead(): String? = suspendCancellableCoroutine { cont ->
+        runOnUiThread {
+            val wv = webView
+            if (wv == null) { cont.resume(null); return@runOnUiThread }
+            wv.evaluateJavascript(
+                "(function(){" +
+                    "var moved = window.InkReader.nextPage();" +
+                    "return new Promise(function(resolve){" +
+                    "setTimeout(function(){" +
+                    "var o = JSON.parse(window.InkReader.getVisibleText());" +
+                    "resolve(JSON.stringify({moved:moved, text:o.text||''}));" +
+                    "}, 450);" +
+                    "});" +
+                    "})()"
+            ) { result ->
+                val text = runCatching {
+                    val clean = result.removeSurrounding("\"").replace("\\\"", "\"")
+                    JSONObject(clean).optString("text", "")
+                }.getOrNull().orEmpty()
+                // 翻到书尾时文本不变（或为空），停止连续朗读，避免重复读最后一页
+                val usable = text.takeIf { it.isNotBlank() && it != lastReadPageText }
+                if (usable != null) lastReadPageText = text
+                cont.resume(usable)
+            }
+        }
+    }
+
+    internal fun toggleReadAloud() = readAloud.togglePlayPause()
+
+    internal fun readAloudNext() = readAloud.next()
+
+    internal fun readAloudPrev() = readAloud.prev()
+
+    internal fun stopReadAloud() {
+        readAloud.stop()
+        readAloudVisible = false
+        ReadAloudService.stop(this)
+    }
+
     companion object {
         private const val EXTRA_BOOK_ID = "book_id"
         private const val ASSET_HOST = "inkreader.local"
@@ -767,4 +873,4 @@ class ReaderActivity : ComponentActivity() {
     }
 }
 
-enum class ReaderPanel { None, Toc, Settings, Bookmarks, Brightness }
+enum class ReaderPanel { None, Toc, Settings, Bookmarks, Brightness, ReadAloud }

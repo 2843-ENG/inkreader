@@ -785,6 +785,116 @@
     return JSON.stringify(getProgressObject());
   }
 
+  /**
+   * 取当前「正在看的这一页」的纯文本，供语音朗读使用。
+   * TXT：取与可视裁剪区相交的段落；EPUB：取当前 rendition 可见的 iframe 正文。
+   * 返回 JSON 字符串：{ title, text }。
+   */
+  function getVisibleText() {
+    var title = '';
+    var text = '';
+    try {
+      if (mode === 'txt') {
+        title = txtState.chunkTitle || '';
+        var clipRect = elClip.getBoundingClientRect();
+        var ps = elFlow.querySelectorAll('p');
+        var picked = [];
+        for (var i = 0; i < ps.length; i++) {
+          var p = ps[i];
+          var r = p.getBoundingClientRect();
+          // CSS 多栏：只有落在当前可视横向窗口内的段落才算「当前页」
+          if (r.width > 0 && r.right > clipRect.left + 1 && r.left < clipRect.right - 1) {
+            var t = (p.textContent || '').replace(/\u200b/g, '').trim();
+            if (t) picked.push(t);
+          }
+        }
+        text = picked.join('\n');
+      } else if (mode === 'epub') {
+        title = epubState.chapter || '';
+        var r = epubState.rendition;
+        var doc = null;
+        if (r && r.getRange) {
+          try {
+            var range = r.getRange();
+            if (range && range.start && range.start.container) {
+              var node = range.start.container;
+              doc = (node.ownerDocument) || (node.nodeType === 9 ? node : null);
+            }
+          } catch (e) { /* ignore */ }
+        }
+        if (!doc && epubDocs.length) doc = epubDocs[epubDocs.length - 1];
+        if (doc) {
+          var body = doc.body || (doc.documentElement && doc.documentElement.querySelector('body'));
+          if (body) {
+            var blocks = body.querySelectorAll('p, h1, h2, h3, h4, li, blockquote');
+            var parts = [];
+            for (var j = 0; j < blocks.length; j++) {
+              var s = (blocks[j].textContent || '').trim();
+              if (s) parts.push(s);
+            }
+            text = parts.join('\n') || (body.textContent || '').trim();
+          }
+        }
+      }
+    } catch (e) {
+      text = '';
+    }
+    return JSON.stringify({ title: title, text: text || '' });
+  }
+
+  /* ========================= 朗读高亮 ========================= */
+  var speakingNodes = [];
+  var SPEAK_COLOR = '#e0432b'; // 朗读中的段落文字变红
+
+  function normalizeText(s) {
+    return (s || '').replace(/\s+/g, '').replace(/\u200b/g, '');
+  }
+
+  function clearSpeakingText() {
+    for (var i = 0; i < speakingNodes.length; i++) {
+      var n = speakingNodes[i];
+      if (n && n.style) {
+        n.style.color = n.__speakPrevColor || '';
+        n.style.fontWeight = n.__speakPrevWeight || '';
+        try { delete n.__speakPrevColor; delete n.__speakPrevWeight; } catch (e) {}
+      }
+    }
+    speakingNodes = [];
+  }
+
+  /** 把当前正在朗读的段落变红；text 为 null/空则清除高亮。 */
+  function setSpeakingText(text) {
+    clearSpeakingText();
+    if (!text) return;
+    var target = normalizeText(text);
+    if (!target) return;
+    var roots = [];
+    if (mode === 'txt' && elFlow) roots.push(elFlow);
+    if (mode === 'epub') {
+      for (var d = 0; d < epubDocs.length; d++) {
+        if (epubDocs[d] && epubDocs[d].body) roots.push(epubDocs[d].body);
+      }
+    }
+    var sels = 'p, h1, h2, h3, h4, li, blockquote';
+    for (var r = 0; r < roots.length; r++) {
+      var nodes = roots[r].querySelectorAll(sels);
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        var nodeText = normalizeText(node.textContent || '');
+        if (!nodeText) continue;
+        // 段落即朗读段：完全相等或互为前缀（朗读分段可能比段落短）
+        if (nodeText === target || nodeText.indexOf(target) === 0 || target.indexOf(nodeText) === 0) {
+          if (!node.style) continue;
+          node.__speakPrevColor = node.style.color;
+          node.__speakPrevWeight = node.style.fontWeight;
+          node.style.color = SPEAK_COLOR;
+          node.style.fontWeight = '600';
+          speakingNodes.push(node);
+        }
+      }
+    }
+  }
+
   function emitReady() {
     var p = getProgressObject();
     call('onReady', JSON.stringify({
@@ -994,6 +1104,9 @@
     goToPercent: goToPercent,
     goToHref: goToHref,
     getProgress: getProgress,
+    getVisibleText: getVisibleText,
+    setSpeakingText: setSpeakingText,
+    clearSpeakingText: clearSpeakingText,
     getToc: getToc,
     toast: toast
   };

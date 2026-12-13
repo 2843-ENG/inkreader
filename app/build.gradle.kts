@@ -1,3 +1,6 @@
+import java.util.Properties
+import java.io.FileInputStream
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,22 +16,35 @@ android {
         applicationId = "com.inkreader.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1"
         vectorDrawables { useSupportLibrary = true }
     }
 
     signingConfigs {
         create("release") {
+            // 密码从 local.properties（已 gitignore）或环境变量读取，不写入公开源码
+            val keystoreProps = Properties()
+            val localPropsFile = rootProject.file("local.properties")
+            if (localPropsFile.exists()) {
+                val input = FileInputStream(localPropsFile)
+                try {
+                    keystoreProps.load(input)
+                } finally {
+                    input.close()
+                }
+            }
             // 兼容两种存放位置：项目根目录的 keystore/ 或直接放在根目录
             val jks = listOf(
                 file("../keystore/inkreader-release.jks"),
                 file("../inkreader-release.jks")
             ).firstOrNull { it.exists() } ?: file("../inkreader-release.jks")
             storeFile = jks
-            storePassword = "inkreader2026"
-            keyAlias = "inkreader"
-            keyPassword = "inkreader2026"
+            storePassword = keystoreProps.getProperty("inkreader.storePassword")
+                ?: System.getenv("INKREADER_STORE_PASSWORD").orEmpty()
+            keyAlias = keystoreProps.getProperty("inkreader.keyAlias", "inkreader")
+            keyPassword = keystoreProps.getProperty("inkreader.keyPassword")
+                ?: System.getenv("INKREADER_KEY_PASSWORD").orEmpty()
         }
     }
 

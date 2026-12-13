@@ -42,15 +42,24 @@ import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Brightness6
 import androidx.compose.material.icons.outlined.FormatListBulleted
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,10 +72,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.inkreader.app.data.repo.ReaderTheme
 import com.inkreader.app.data.repo.ReaderThemes
 import com.inkreader.app.reader.ReaderActivity
 import com.inkreader.app.reader.ReaderPanel
+import com.inkreader.app.tts.ReadAloudManager
+import com.inkreader.app.tts.ui.TtsSettingsScreen
 import com.inkreader.app.ui.theme.InkBrownLight
 import com.inkreader.app.ui.theme.InkOnDark
 import com.inkreader.app.ui.theme.InkOnDarkSoft
@@ -170,6 +182,7 @@ fun ReaderRoot(
                 onSeekCommit = { activity.seekTo(activity.percentState) },
                 onToc = { activity.openPanel(ReaderPanel.Toc) },
                 onBookmarks = { activity.openPanel(ReaderPanel.Bookmarks) },
+                onReadAloud = { activity.onReadAloudButton() },
                 onSettings = { activity.openPanel(ReaderPanel.Settings) },
                 onBrightness = { activity.openPanel(ReaderPanel.Brightness) }
             )
@@ -227,7 +240,32 @@ fun ReaderRoot(
                 )
             }
 
+            ReaderPanel.ReadAloud -> BottomPanel(
+                title = "语音朗读",
+                fg = barFg, muted = barMuted, barBg = barBg,
+                onClose = { activity.panel = ReaderPanel.None }
+            ) {
+                ReadAloudPanel(
+                    activity = activity,
+                    fg = barFg, muted = barMuted, accent = barAccent,
+                )
+            }
+
             ReaderPanel.None -> Unit
+        }
+
+        // 语音朗读设置（从阅读器内进入，沿用阅读器主题）
+        if (activity.showTtsSettings) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                TtsSettingsScreen(
+                    manager = ReadAloudManager.get(activity),
+                    onBack = { activity.showTtsSettings = false },
+                )
+            }
         }
 
         // 首次加载
@@ -252,6 +290,7 @@ fun ReaderRoot(
                 }
             }
         }
+
     }
 }
 
@@ -341,6 +380,7 @@ private fun ReaderBottomBar(
     onSeekCommit: () -> Unit,
     onToc: () -> Unit,
     onBookmarks: () -> Unit,
+    onReadAloud: () -> Unit,
     onSettings: () -> Unit,
     onBrightness: () -> Unit
 ) {
@@ -393,6 +433,7 @@ private fun ReaderBottomBar(
             ) {
                 BarAction("目录", Icons.Outlined.FormatListBulleted, fg, onToc)
                 BarAction("书签", Icons.Outlined.Bookmarks, fg, onBookmarks)
+                BarAction("朗读", Icons.Outlined.VolumeUp, fg, onReadAloud)
                 BarAction("亮度", Icons.Outlined.Brightness6, fg, onBrightness)
                 BarAction("设置", Icons.Outlined.Settings, fg, onSettings)
             }
@@ -417,6 +458,128 @@ private fun BarAction(
         Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(21.dp))
         Spacer(Modifier.height(4.dp))
         Text(label, color = tint.copy(alpha = 0.78f), fontSize = 10.5.sp)
+    }
+}
+
+@Composable
+private fun ReadAloudPanel(
+    activity: ReaderActivity,
+    fg: Color,
+    muted: Color,
+    accent: Color,
+) {
+    val manager = remember { ReadAloudManager.get(activity) }
+    val store = remember { manager.engineStore() }
+    val state by manager.state.collectAsStateWithLifecycle()
+    val prefs by store.readAloud.collectAsStateWithLifecycle()
+    val engines by store.engines.collectAsStateWithLifecycle()
+    val engineName = if (prefs.engineId == com.inkreader.app.tts.TtsEngineStore.SYSTEM_ENGINE_ID) {
+        "系统内置"
+    } else {
+        engines.firstOrNull { it.id == prefs.engineId }?.name ?: "系统内置"
+    }
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 12.dp)
+    ) {
+        // ---- 控件 ----
+        if (state.currentText.isNotBlank()) {
+            Text(
+                text = state.currentText,
+                color = muted,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+        state.error?.let { err ->
+            Text(err, color = MaterialTheme.colorScheme.error, fontSize = 11.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = { manager.prev() }, enabled = state.currentSegment > 0) {
+                Icon(Icons.Rounded.SkipPrevious, contentDescription = "上一段", tint = fg)
+            }
+            Box(
+                Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.18f))
+                    .clickable { manager.togglePlayPause() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (state.playing) "暂停" else "播放",
+                    tint = accent,
+                    modifier = Modifier.size(28.dp),
+                )
+            }
+            IconButton(
+                onClick = { manager.next() },
+                enabled = state.currentSegment < state.totalSegments - 1,
+            ) {
+                Icon(Icons.Rounded.SkipNext, contentDescription = "下一段", tint = fg)
+            }
+            IconButton(onClick = { activity.stopReadAloud() }) {
+                Icon(Icons.Rounded.Close, contentDescription = "停止", tint = muted)
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        HorizontalDivider(color = muted.copy(alpha = 0.18f))
+        Spacer(Modifier.height(12.dp))
+
+        // ---- 简单设置 ----
+        Text("朗读引擎 · $engineName", color = fg, fontSize = 13.sp)
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("语速", color = fg, fontSize = 12.5.sp, modifier = Modifier.width(40.dp))
+            Slider(
+                value = prefs.speed.coerceIn(0.5f, 2f),
+                onValueChange = { v -> store.updateReadAloud { it.copy(speed = v) } },
+                valueRange = 0.5f..2f,
+                colors = SliderDefaults.colors(
+                    thumbColor = accent, activeTrackColor = accent,
+                    inactiveTrackColor = muted.copy(alpha = 0.28f),
+                ),
+                modifier = Modifier.weight(1f),
+            )
+            Text(String.format("%.1f", prefs.speed), color = muted, fontSize = 11.sp,
+                modifier = Modifier.width(30.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("每段", color = fg, fontSize = 12.5.sp, modifier = Modifier.width(40.dp))
+            Slider(
+                value = prefs.readChunkSize.toFloat().coerceIn(40f, 300f),
+                onValueChange = { v -> store.updateReadAloud { it.copy(readChunkSize = v.toInt()) } },
+                valueRange = 40f..300f,
+                colors = SliderDefaults.colors(
+                    thumbColor = accent, activeTrackColor = accent,
+                    inactiveTrackColor = muted.copy(alpha = 0.28f),
+                ),
+                modifier = Modifier.weight(1f),
+            )
+            Text("${prefs.readChunkSize}", color = muted, fontSize = 11.sp,
+                modifier = Modifier.width(30.dp))
+        }
+        Spacer(Modifier.height(6.dp))
+        TextButton(
+            onClick = { activity.showTtsSettings = true },
+            colors = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = accent),
+        ) {
+            Text("朗读设置（引擎等） ›", fontSize = 12.5.sp)
+        }
     }
 }
 
@@ -757,6 +920,29 @@ private fun SettingsPanel(
         Spacer(Modifier.height(18.dp))
         HorizontalDivider(color = muted.copy(alpha = 0.18f))
         Spacer(Modifier.height(12.dp))
+        // 语音朗读：在阅读器内进入设置
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { activity.showTtsSettings = true }
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                Icons.Outlined.VolumeUp,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("语音朗读", color = fg, fontSize = 13.5.sp)
+                Text("引擎、语速与试听", color = muted, fontSize = 11.sp)
+            }
+            Text("›", color = muted, fontSize = 20.sp)
+        }
+        Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("音量键翻页", color = fg, fontSize = 13.5.sp)
