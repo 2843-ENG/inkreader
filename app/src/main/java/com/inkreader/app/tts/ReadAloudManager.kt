@@ -3,20 +3,35 @@ package com.inkreader.app.tts
 import android.content.Context
 import android.media.MediaPlayer
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/** 朗读单元：一个自然段 + 它在书里的定位锚点（JSON 字符串，由阅读引擎解释）。 */
+data class ReadingUnit(val text: String, val anchor: String)
+
+/** 一章的朗读单元；index 为 EPUB spine 下标或 TXT 分块下标。 */
+data class ChapterUnits(val index: Int, val title: String, val units: List<ReadingUnit>)
+
+/** 当前屏幕正在看的位置：从这一章的这一段开始读。 */
+data class ViewStart(val chapterIndex: Int, val unitIndex: Int, val title: String)
 
 /**
  * 朗读状态。
@@ -31,7 +46,12 @@ data class ReadAloudState(
     val currentText: String = "",
     val title: String = "",
     val error: String? = null,
+    /** 用户手动翻页离开了朗读位置：屏幕归用户，自动翻页暂停。 */
+    val detached: Boolean = false,
 )
+
+/** 朗读分段：一个自然段可能被按标点切成多句（共享同一段落锚点）。 */
+private data class SpeechSeg(val unitIndex: Int, val anchor: String, val text: String)
 
 /**
  * 朗读管理器（单例，绑应用上下文）。
@@ -40,7 +60,11 @@ data class ReadAloudState(
  *  - 系统引擎 → [SystemTtsEngine] 直接说文本
  *  - 云端/AI 引擎 → [TtsSynthesizer] 合成字节 → 缓存文件 → [MediaPlayer] 播放
  *
- * 支持：播放/暂停/继续/停止/上一段/下一段、语速、断点续读（记住段落索引）。
+ * 朗读位置与屏幕位置解耦：
+ *  - 文本流按「章 → 自然段」加载，与视口无关；段落在流里是完整单元，不会被页边界切开；
+ *  - 屏幕由 [ensureVisibleCb] 做绝对定位（幂等、可前可后），只在段落切换且不在可见页时才翻屏；
+ *  - 用户手动翻页只改屏幕：检测到当前朗读段不在可见页就进入 detached，不再自动翻屏；
+ *    用户翻回朗读页（或点「回到朗读」）自动恢复跟随，点「从本页开始读」则把朗读位置重设到当前页。
  */
 class ReadAloudManager private constructor(private val appContext: Context) {
 
@@ -50,15 +74,61 @@ class ReadAloudManager private constructor(private val appContext: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var playJob: Job? = null
+    private var startJob: Job? = null
     private var mediaPlayer: MediaPlayer? = null
+
+    @Volatile
     private var session = 0
 
-    private val segments = mutableListOf<String>()
+    /** 线性朗读分段（跨章连续追加）。 */
+    private val segments = mutableListOf<SpeechSeg>()
+
+    /** 已加载到第几章（-1 表示还没加载）。 */
+    private var lastLoadedChapter = -1
+
+    @Volatile
+    private var endOfBook = false
+
+    /** 串行化章节加载与分段追加。 */
+    private val contentMutex = Mutex()
+
+    /** 当前播放游标。生产者线程会读取它，需要 volatile。 */
+    @Volatile
     private var cursor = 0
-    /** 连续朗读：读完当前文本后，由外部翻页并提供下一页文本；返回 null 表示到书尾。 */
-    private var pageSupplier: (suspend () -> String?)? = null
-    /** 段落高亮回调：传入当前朗读段落文本，null 表示清除高亮。 */
-    var onSpeakingText: ((String?) -> Unit)? = null
+
+    /** 当前朗读段的锚点 / 文本（供视图变化时判断是否已回到朗读位置）。 */
+    @Volatile
+    private var currentAnchor = ""
+
+    @Volatile
+    private var currentText = ""
+
+    /** 用户是否已手动翻离朗读位置。 */
+    @Volatile
+    private var detached = false
+
+    /** 管理器自己正在翻屏，期间忽略视图变化回调，避免误判成用户翻页。 */
+    @Volatile
+    private var autoNavigating = false
+
+    /* ---------- 阅读引擎宿主回调 ---------- */
+
+    @Volatile
+    private var loadChapterCb: (suspend (Int) -> ChapterUnits?)? = null
+
+    @Volatile
+    private var ensureVisibleCb: (suspend (String) -> Boolean)? = null
+
+    @Volatile
+    private var isVisibleCb: (suspend (String) -> Boolean)? = null
+
+    @Volatile
+    private var viewStartCb: (suspend () -> ViewStart?)? = null
+
+    /** 段落高亮回调：(anchor, text)；anchor 为 null 表示清除高亮。 */
+    @Volatile
+    var onHighlight: ((String?, String?) -> Unit)? = null
+
     private var chunkSize = 150
     private val cacheDir: File by lazy {
         File(appContext.cacheDir, "tts").apply { mkdirs() }
@@ -73,24 +143,149 @@ class ReadAloudManager private constructor(private val appContext: Context) {
     fun synthesizer(): TtsSynthesizer = synthesizer
     fun systemVoices(): List<TtsVoice> = systemTts.voices()
 
+    /** 绑定当前阅读页（Activity）提供的阅读引擎能力。 */
+    fun bindHost(
+        loadChapter: suspend (Int) -> ChapterUnits?,
+        ensureVisible: suspend (String) -> Boolean,
+        isVisible: suspend (String) -> Boolean,
+        viewStart: suspend () -> ViewStart?,
+        onHighlight: (String?, String?) -> Unit,
+    ) {
+        loadChapterCb = loadChapter
+        ensureVisibleCb = ensureVisible
+        isVisibleCb = isVisible
+        viewStartCb = viewStart
+        this.onHighlight = onHighlight
+    }
+
+    /** 阅读页销毁时解绑：已加载的分段会继续播完，但不再请求新章节 / 翻屏。 */
+    fun clearHost() {
+        loadChapterCb = null
+        ensureVisibleCb = null
+        isVisibleCb = null
+        viewStartCb = null
+        onHighlight = null
+    }
+
     @Synchronized fun segmentCount(): Int = segments.size
-    @Synchronized fun segmentAt(index: Int): String? = segments.getOrNull(index)
-    @Synchronized fun appendSegments(parts: List<String>) { segments.addAll(parts) }
+    @Synchronized private fun segmentAt(index: Int): SpeechSeg? = segments.getOrNull(index)
+
+    /** 调用方需持有 this 锁。 */
+    private fun appendUnitsLocked(units: List<ReadingUnit>, from: Int) {
+        for (ui in from until units.size) {
+            val u = units[ui]
+            val parts = SpeechSegmenter.split(u.text, chunkSize)
+            for (p in parts) {
+                if (p.isNotBlank()) segments.add(SpeechSeg(ui, u.anchor, p))
+            }
+        }
+    }
 
     /**
-     * 开始朗读一段文本（自动分句）。
-     * [nextPage] 非空时启用连续朗读：当前文本读完后自动翻页取下一页继续读。
+     * 确保第 [index] 个分段已经加载：不够时按章往后追加（纯文本加载，不动屏幕）。
+     * 返回 false 表示没有更多内容（书尾）或宿主不可用。
      */
-    fun start(text: String, title: String = "", nextPage: (suspend () -> String?)? = null) {
-        if (text.isBlank()) return
+    private suspend fun ensureSegments(index: Int): Boolean {
+        if (index < segmentCount()) return true
+        return contentMutex.withLock {
+            if (index < segmentCount()) return@withLock true
+            if (endOfBook) return@withLock false
+            val loader = loadChapterCb
+            if (loader == null) {
+                endOfBook = true
+                return@withLock false
+            }
+            var next = lastLoadedChapter + 1
+            var guard = 0
+            while (guard++ < 300) {
+                val ch = try {
+                    loader(next)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (ch == null) {
+                    endOfBook = true
+                    return@withLock false
+                }
+                synchronized(this) {
+                    if (ch.units.isNotEmpty()) appendUnitsLocked(ch.units, 0)
+                    lastLoadedChapter = next
+                }
+                if (index < segmentCount()) return@withLock true
+                next = lastLoadedChapter + 1
+            }
+            endOfBook = true
+            false
+        }
+    }
+
+    /**
+     * 从当前屏幕可见页的第一个自然段开始朗读。
+     * 这是「朗读」按钮与「从本页开始读」的统一入口。
+     */
+    fun startFromView() {
+        startJob?.cancel()
         stopInternal(clearSegments = true)
+        val mySession = session
+        // 同步置为播放态，避免前台服务在异步取文期间误判为播放结束而 stopSelf
+        _state.value = ReadAloudState(playing = true, synthesizing = true)
+        startJob = scope.launch {
+            val getter = viewStartCb
+            if (getter == null) {
+                if (mySession == session) _state.value = ReadAloudState(error = "阅读引擎未就绪")
+                return@launch
+            }
+            val vs = try {
+                getter()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (mySession != session) return@launch
+            if (vs == null) {
+                _state.value = ReadAloudState(error = "无法定位当前页")
+                return@launch
+            }
+            startAt(vs.chapterIndex, vs.unitIndex, vs.title, mySession)
+        }
+    }
+
+    /** 从指定章节的指定自然段开始朗读。 */
+    private suspend fun startAt(chapterIndex: Int, unitIndex: Int, titleHint: String, mySession: Int) {
+        val loader = loadChapterCb
+        if (loader == null) {
+            if (mySession == session) _state.value = ReadAloudState(error = "阅读引擎未就绪")
+            return
+        }
+        val ch = try {
+            loader(chapterIndex)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (mySession != session) return
+        if (ch == null || ch.units.isEmpty()) {
+            _state.value = ReadAloudState(error = "当前页没有可朗读的文字")
+            return
+        }
         chunkSize = store.readAloud.value.readChunkSize
-        pageSupplier = nextPage
-        val parts = SpeechSegmenter.split(text, chunkSize)
-        if (parts.isEmpty()) return
-        segments.clear()
-        segments.addAll(parts)
-        cursor = 0
+        val from = unitIndex.coerceIn(0, ch.units.size - 1)
+        synchronized(this) {
+            segments.clear()
+            appendUnitsLocked(ch.units, from)
+            lastLoadedChapter = chapterIndex
+            endOfBook = false
+            cursor = 0
+            val first = segments.firstOrNull()
+            currentAnchor = first?.anchor.orEmpty()
+            currentText = first?.text.orEmpty()
+        }
+        detached = false
+        val title = titleHint.ifBlank { ch.title }.ifBlank { _state.value.title }
         playFromCursor(title)
     }
 
@@ -98,13 +293,18 @@ class ReadAloudManager private constructor(private val appContext: Context) {
     private fun playFromCursor(title: String = _state.value.title) {
         val mySession = ++session
         playJob?.cancel()
+        val first = segmentAt(cursor)
+        if (first != null) {
+            currentAnchor = first.anchor
+            currentText = first.text
+        }
         // 同步先把 playing 置 true，避免前台服务订阅到默认 false/false 误判为播放结束而 stopSelf
         _state.value = ReadAloudState(
             playing = true, paused = false, currentSegment = cursor,
-            totalSegments = segments.size, currentText = segments.getOrNull(cursor).orEmpty(),
-            title = title
+            totalSegments = segmentCount(), currentText = first?.text.orEmpty(),
+            title = title, detached = detached
         )
-        Log.d("InkTTS", "playFromCursor: session=$mySession, cursor=$cursor, total=${segments.size}")
+        Log.d("InkTTS", "playFromCursor: session=$mySession, cursor=$cursor, total=${segmentCount()}, detached=$detached")
         playJob = scope.launch {
             val prefs = store.readAloud.value
             val engine = store.engine(prefs.engineId)
@@ -117,6 +317,53 @@ class ReadAloudManager private constructor(private val appContext: Context) {
         }
     }
 
+    /**
+     * 开始播第 [index] 段：跟随模式下把屏幕绝对定位到该段锚点（已可见则不动），
+     * 然后按可见性高亮并更新状态。返回 null 表示会话已切换。
+     */
+    private suspend fun beginSegment(mySession: Int, index: Int, title: String): SpeechSeg? {
+        if (mySession != session) return null
+        val seg = segmentAt(index) ?: return null
+        currentAnchor = seg.anchor
+        currentText = seg.text
+        if (detached) {
+            // 用户翻到了前面「剧透」：朗读追到用户正在看的这一页时自动恢复跟随
+            val checker = isVisibleCb
+            if (checker != null) {
+                val vis = try {
+                    checker(seg.anchor)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                }
+                if (vis) setDetached(false)
+            }
+        }
+        if (!detached) {
+            val ev = ensureVisibleCb
+            if (ev != null) {
+                autoNavigating = true
+                try {
+                    ev(seg.anchor)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                } finally {
+                    autoNavigating = false
+                }
+            }
+        }
+        if (mySession != session) return null
+        onHighlight?.invoke(seg.anchor, seg.text)
+        _state.value = _state.value.copy(
+            playing = true, paused = false, currentSegment = index,
+            totalSegments = segmentCount(), currentText = seg.text,
+            title = title, error = null, detached = detached
+        )
+        return seg
+    }
+
     private suspend fun playWithSystem(mySession: Int, prefs: ReadAloudPreferences, title: String) {
         if (!systemTts.awaitReady()) {
             _state.value = _state.value.copy(
@@ -125,35 +372,25 @@ class ReadAloudManager private constructor(private val appContext: Context) {
             return
         }
         systemTts.setVoice(prefs.voiceId)
-        var noMore = false
         while (mySession == session && scope.isActive) {
-            // 与云端一致：读完当前文本后翻页取下一页续读
-            while (cursor >= segmentCount() && !noMore && mySession == session && scope.isActive) {
-                val supplier = pageSupplier
-                if (supplier == null) { noMore = true; break }
-                val nextText = try { supplier() } catch (_: Throwable) { null }
-                if (nextText.isNullOrBlank()) { noMore = true; break }
-                appendSegments(SpeechSegmenter.split(nextText, chunkSize))
+            val index = cursor
+            if (!ensureSegments(index)) {
+                if (endOfBook) break
+                delay(40)
+                continue
             }
-            if (cursor >= segmentCount()) break
-            val text = segmentAt(cursor) ?: break
-            _state.value = _state.value.copy(
-                playing = true, paused = false,
-                currentSegment = cursor, totalSegments = segmentCount(),
-                currentText = text, title = title, error = null,
-            )
-            onSpeakingText?.invoke(text)
+            val seg = beginSegment(mySession, index, title) ?: break
             val ok = withContext(Dispatchers.Main) {
-                systemTts.speakOne(text, prefs.speed, prefs.pitch)
+                systemTts.speakOne(seg.text, prefs.speed, prefs.pitch)
             }
             if (!ok || mySession != session) break
-            cursor++
+            cursor = index + 1
         }
         if (mySession == session) {
-            onSpeakingText?.invoke(null)
+            onHighlight?.invoke(null, null)
             _state.value = _state.value.copy(
                 playing = false, currentSegment = segmentCount(),
-                currentText = "", paused = false,
+                currentText = "", paused = false, synthesizing = false,
             )
         }
     }
@@ -165,95 +402,112 @@ class ReadAloudManager private constructor(private val appContext: Context) {
         title: String,
     ) {
         val ext = engine.provider.audioFormats.firstOrNull() ?: "mp3"
-        // 缓冲池：1 条在播 + 最多 3 条已合成待播。生产者提前合成，消费者只管播放。
-        val pool = java.util.concurrent.ConcurrentHashMap<Int, File>()
-        val producerDone = java.util.concurrent.atomic.AtomicBoolean(false)
-        val producerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
-        val noMorePages = java.util.concurrent.atomic.AtomicBoolean(false)
+        // 缓冲池：1 条在播 + 最多 bufferSize 条已合成待播（可在朗读设置里调，3~10）。
+        val pool = ConcurrentHashMap<Int, File>()
+        val producerDone = AtomicBoolean(false)
+        val producerError = AtomicReference<String?>(null)
+        val finished = AtomicBoolean(false)
 
         try {
             coroutineScope {
-                // 生产者：从当前断点往前合成，池子满时稍等，保证不无限占用内存/显存
-                launch(Dispatchers.IO) {
-                    var i = cursor
-                    while (isActive && mySession == session) {
-                        // 翻页预取：需要的新段还没生成时，提前翻页取文本接上去，
-                        // 这样翻页处的首段也在池子里预先合成，不会卡等待。
-                        while (i >= segmentCount() && !noMorePages.get() && isActive && mySession == session) {
-                            val supplier = pageSupplier
-                            if (supplier == null) { noMorePages.set(true); break }
-                            val nextText = try { supplier() } catch (_: Throwable) { null }
-                            if (nextText.isNullOrBlank()) { noMorePages.set(true); break }
-                            appendSegments(SpeechSegmenter.split(nextText, chunkSize))
+                // 生产者：从当前断点往前合成；分段不够时按章加载纯文本（不动屏幕），
+                // 所以缓冲池可以提前合成下一页、下一章的内容。
+                val producerJob = launch(Dispatchers.IO) {
+                    try {
+                        var i = cursor
+                        while (isActive && mySession == session && !finished.get()) {
+                            if (i >= segmentCount()) {
+                                if (!ensureSegments(i)) {
+                                    if (endOfBook) break
+                                    delay(40)
+                                    continue
+                                }
+                            }
+                            if (pool.containsKey(i)) { i++; continue }
+                            val limit = store.readAloud.value.bufferSize
+                                .coerceIn(ReadAloudPreferences.MIN_BUFFER_SIZE, ReadAloudPreferences.MAX_BUFFER_SIZE)
+                            while (pool.size >= limit && isActive && mySession == session && !finished.get()) delay(40)
+                            if (!isActive || mySession != session || finished.get()) break
+                            val seg = segmentAt(i) ?: break
+                            val out = File(cacheDir, "seg_${mySession}_$i.$ext")
+                            try {
+                                val ok = synthesizer.synthesizeToFile(
+                                    engine = engine,
+                                    request = TtsSynthesisRequest(
+                                        text = seg.text,
+                                        voiceId = prefs.voiceId.ifBlank { engine.voiceId },
+                                        speed = prefs.speed,
+                                        pitch = prefs.pitch,
+                                        format = ext,
+                                    ),
+                                    output = out,
+                                )
+                                if (!ok) { out.delete(); break }
+                                if (!isActive || mySession != session || finished.get()) { out.delete(); break }
+                                pool[i] = out
+                                _state.value = _state.value.copy(buffered = pool.size)
+                            } catch (e: CancellationException) {
+                                out.delete()
+                                throw e
+                            } catch (t: Throwable) {
+                                out.delete()
+                                producerError.set(t.message?.let { TtsError.sanitize(it) } ?: "合成失败")
+                                break
+                            }
+                            i++
                         }
-                        if (i >= segmentCount()) break
-                        if (pool.containsKey(i)) { i++; continue }
-                        while (pool.size >= PREFETCH && isActive && mySession == session) delay(80)
-                        if (!isActive || mySession != session) break
-                        val text = segmentAt(i) ?: break
-                        val out = File(cacheDir, "seg_${mySession}_$i.$ext")
-                        try {
-                            val ok = synthesizer.synthesizeToFile(
-                                engine = engine,
-                                request = TtsSynthesisRequest(
-                                    text = text,
-                                    voiceId = prefs.voiceId.ifBlank { engine.voiceId },
-                                    speed = prefs.speed,
-                                    pitch = prefs.pitch,
-                                    format = ext,
-                                ),
-                                output = out,
-                            )
-                            if (!ok) { out.delete(); break }
-                            if (!isActive || mySession != session) { out.delete(); break }
-                            pool[i] = out
-                            _state.value = _state.value.copy(buffered = pool.size)
-                        } catch (t: Throwable) {
-                            out.delete()
-                            producerError.set(t.message?.let { TtsError.sanitize(it) } ?: "合成失败")
-                            break
-                        }
-                        i++
+                    } finally {
+                        producerDone.set(true)
                     }
-                    producerDone.set(true)
                 }
 
-                // 消费者：播完立刻取池子里已合成好的下一段，几乎无等待
-                while (cursor < segmentCount() && mySession == session && isActive) {
-                    val index = cursor
-                    var file = pool.remove(index)
-                    while (file == null && !producerDone.get() && mySession == session && isActive) {
-                        _state.value = _state.value.copy(synthesizing = true, buffered = pool.size)
-                        delay(60)
-                        file = pool.remove(index)
-                    }
-                    _state.value = _state.value.copy(synthesizing = false, buffered = pool.size)
-                    if (file == null) break // 合成失败或会话已切换
-                    if (mySession != session || !isActive) { file.delete(); break }
+                // 消费者：等音频合成好 → 跟随翻屏/高亮 → 播放；播完立刻取池子里下一段
+                try {
+                    while (mySession == session && isActive && !finished.get()) {
+                        val index = cursor
+                        if (!ensureSegments(index)) {
+                            if (endOfBook) break
+                            delay(40)
+                            continue
+                        }
+                        var file = pool.remove(index)
+                        while (file == null && !producerDone.get() && mySession == session && isActive) {
+                            _state.value = _state.value.copy(synthesizing = true, buffered = pool.size)
+                            delay(40)
+                            file = pool.remove(index)
+                        }
+                        _state.value = _state.value.copy(synthesizing = false, buffered = pool.size)
+                        if (file == null) break // 合成失败或会话已切换
+                        if (mySession != session || !isActive) { file.delete(); break }
 
-                    val currentText = segmentAt(index).orEmpty()
+                        beginSegment(mySession, index, title)
+                        if (mySession != session) { file.delete(); break }
+                        playFile(mySession, file)
+                        file.delete()
+                        if (mySession != session) break
+                        cursor = index + 1
+                    }
+                } finally {
+                    finished.set(true)
+                    producerJob.cancel()
+                }
+            }
+            if (mySession == session) onHighlight?.invoke(null, null)
+            if (mySession == session) {
+                val err = producerError.get()
+                if (err != null) {
                     _state.value = _state.value.copy(
-                        playing = true, paused = false,
-                        currentSegment = index, totalSegments = segmentCount(),
-                        currentText = currentText, title = title, error = null,
+                        playing = false, paused = false, synthesizing = false,
+                        error = err, buffered = 0,
                     )
-                    onSpeakingText?.invoke(currentText)
-                    playFile(mySession, file)
-                    file.delete()
-                    if (mySession != session) break
-                    cursor = index + 1
+                } else {
+                    _state.value = _state.value.copy(
+                        playing = false, currentSegment = segmentCount(),
+                        currentText = "", paused = false, buffered = 0, synthesizing = false,
+                    )
                 }
             }
-            if (mySession == session) onSpeakingText?.invoke(null)
-            if (producerError.get() != null && mySession == session && cursor >= segmentCount()) {
-                _state.value = _state.value.copy(playing = false, error = producerError.get())
-            } else if (mySession == session) {
-                _state.value = _state.value.copy(
-                    playing = false, currentSegment = segmentCount(),
-                    currentText = "", paused = false, buffered = 0,
-                )
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
             if (mySession == session) {
@@ -296,7 +550,9 @@ class ReadAloudManager private constructor(private val appContext: Context) {
         }
         withContext(Dispatchers.Main) {
             mediaPlayer?.let { mp ->
-                if (mp.isPlaying) mp.stop()
+                try {
+                    if (mp.isPlaying) mp.stop()
+                } catch (_: Exception) {}
                 mp.release()
             }
             mediaPlayer = null
@@ -332,28 +588,88 @@ class ReadAloudManager private constructor(private val appContext: Context) {
         }
     }
 
-    /** 下一段：停止当前，游标 +1 后重播。 */
+    /** 下一段：已到已加载内容的末尾时由播放循环按章续载。 */
     fun next() {
-        if (cursor >= segments.size - 1) return
-        cursor++
-        playFromCursor(_state.value.title)
+        if (!isActive && segmentCount() == 0) return
+        val title = _state.value.title
+        if (endOfBook && cursor + 1 >= segmentCount()) return
+        cursor = cursor + 1
+        setDetached(false)
+        playFromCursor(title)
     }
 
     /** 上一段。 */
     fun prev() {
         if (cursor <= 0) return
         cursor--
+        setDetached(false)
         playFromCursor(_state.value.title)
+    }
+
+    private fun setDetached(value: Boolean) {
+        if (detached == value) return
+        detached = value
+        _state.value = _state.value.copy(detached = value)
+    }
+
+    /**
+     * 阅读页的可见内容发生变化（用户翻页/跳转，或引擎自动翻屏）时调用。
+     * 据此判断用户是「翻回朗读页」还是「翻离朗读页」，自动切换跟随/自由浏览。
+     */
+    fun onViewChanged() {
+        if (!isActive) return
+        val a = currentAnchor
+        if (a.isEmpty()) return
+        if (autoNavigating) return
+        scope.launch {
+            delay(120) // 等翻页动画/布局稳定
+            if (!isActive || autoNavigating) return@launch
+            if (a != currentAnchor) return@launch
+            val checker = isVisibleCb ?: return@launch
+            val vis = try {
+                checker(a)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                return@launch
+            }
+            if (a != currentAnchor || autoNavigating) return@launch
+            if (vis && detached) {
+                setDetached(false)
+                onHighlight?.invoke(a, currentText)
+            } else if (!vis && !detached) {
+                setDetached(true)
+                if (store.readAloud.value.pauseOnManualTurn) pause()
+            }
+        }
+    }
+
+    /** 「回到朗读」：把屏幕跳回当前正在朗读的段落，并恢复自动跟随。 */
+    fun followCurrent() {
+        val a = currentAnchor
+        if (a.isEmpty()) {
+            setDetached(false)
+            return
+        }
+        scope.launch {
+            setDetached(false)
+            val ev = ensureVisibleCb ?: return@launch
+            autoNavigating = true
+            try {
+                ev(a)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            } finally {
+                autoNavigating = false
+            }
+            if (a == currentAnchor) onHighlight?.invoke(a, currentText)
+        }
     }
 
     fun stop() = stopInternal(clearSegments = true)
 
-    private fun stopInternal(clearSegments: Boolean) {
-        session++
-        onSpeakingText?.invoke(null)
-        playJob?.cancel()
-        playJob = null
-        systemTts.stop()
+    private fun releaseMediaPlayer() {
         mediaPlayer?.let { mp ->
             try {
                 if (mp.isPlaying) mp.stop()
@@ -361,9 +677,27 @@ class ReadAloudManager private constructor(private val appContext: Context) {
             } catch (_: Exception) {}
         }
         mediaPlayer = null
+    }
+
+    private fun stopInternal(clearSegments: Boolean) {
+        session++
+        startJob?.cancel()
+        startJob = null
+        onHighlight?.invoke(null, null)
+        playJob?.cancel()
+        playJob = null
+        systemTts.stop()
+        releaseMediaPlayer()
         if (clearSegments) {
-            segments.clear()
-            cursor = 0
+            synchronized(this) {
+                segments.clear()
+                lastLoadedChapter = -1
+                endOfBook = false
+                cursor = 0
+                currentAnchor = ""
+                currentText = ""
+            }
+            detached = false
             _state.value = ReadAloudState()
         }
     }
@@ -378,14 +712,14 @@ class ReadAloudManager private constructor(private val appContext: Context) {
     }
 
     fun release() {
+        startJob?.cancel()
         stopInternal(clearSegments = true)
+        clearHost()
         systemTts.shutdown()
         scope.cancel()
     }
 
     companion object {
-        const val PREFETCH = 3
-
         @Volatile
         private var INSTANCE: ReadAloudManager? = null
 

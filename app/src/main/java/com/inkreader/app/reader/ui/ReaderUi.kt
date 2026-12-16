@@ -15,9 +15,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,9 +28,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -93,6 +99,7 @@ data class TocEntry(
     val percent: Float = 0f
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ReaderRoot(
     activity: ReaderActivity,
@@ -264,6 +271,55 @@ fun ReaderRoot(
                 TtsSettingsScreen(
                     manager = ReadAloudManager.get(activity),
                     onBack = { activity.showTtsSettings = false },
+                )
+            }
+        }
+
+        // 语音朗读：用户手动翻页离开朗读位置后的跟随提示条
+        val ttsState by ReadAloudManager.get(activity).state.collectAsStateWithLifecycle()
+        AnimatedVisibility(
+            visible = activity.readAloudVisible && ttsState.detached &&
+                (ttsState.playing || ttsState.paused),
+            modifier = Modifier.align(Alignment.TopCenter),
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(160))
+        ) {
+            Row(
+                Modifier
+                    // 沉浸阅读时状态栏被隐藏，statusBarsPadding() 会变为 0，浮窗直接顶到水滴/挖空区域。
+                    // 这里按「状态栏（忽略可见性）+ 刘海/挖空区域」取并集，再多留一段间距，
+                    // 保证水滴屏、挖孔屏和横屏刘海下浮窗都落在安全区域内。
+                    .windowInsetsPadding(
+                        WindowInsets.statusBarsIgnoringVisibility.union(WindowInsets.displayCutout)
+                    )
+                    .padding(top = 14.dp, start = 12.dp, end = 12.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(barBg)
+                    .border(0.8.dp, hairline, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("朗读在其他页", color = barMuted, fontSize = 11.5.sp)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "回到朗读",
+                    color = barAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { activity.followReadAloud() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+                Text(
+                    "从本页读",
+                    color = barAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { activity.readFromThisPage() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
                 )
             }
         }
@@ -535,6 +591,25 @@ private fun ReadAloudPanel(
                 Icon(Icons.Rounded.Close, contentDescription = "停止", tint = muted)
             }
         }
+        if (state.detached) {
+            Row(
+                Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                TextButton(
+                    onClick = { activity.followReadAloud() },
+                    colors = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = accent),
+                ) {
+                    Text("回到朗读位置", fontSize = 12.5.sp)
+                }
+                TextButton(
+                    onClick = { activity.readFromThisPage() },
+                    colors = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = accent),
+                ) {
+                    Text("从本页开始读", fontSize = 12.5.sp)
+                }
+            }
+        }
 
         Spacer(Modifier.height(14.dp))
         HorizontalDivider(color = muted.copy(alpha = 0.18f))
@@ -572,6 +647,16 @@ private fun ReadAloudPanel(
             )
             Text("${prefs.readChunkSize}", color = muted, fontSize = 11.sp,
                 modifier = Modifier.width(30.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.weight(1f)) {
+                Text("手动翻页时暂停朗读", color = fg, fontSize = 12.5.sp)
+                Text("回顾前文时不打扰，翻回朗读页可继续", color = muted, fontSize = 10.5.sp)
+            }
+            androidx.compose.material3.Switch(
+                checked = prefs.pauseOnManualTurn,
+                onCheckedChange = { v -> store.updateReadAloud { it.copy(pauseOnManualTurn = v) } }
+            )
         }
         Spacer(Modifier.height(6.dp))
         TextButton(

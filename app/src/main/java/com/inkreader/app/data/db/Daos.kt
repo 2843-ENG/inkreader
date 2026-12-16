@@ -33,11 +33,35 @@ interface BookDao {
     @Query("DELETE FROM books WHERE id = :id")
     suspend fun delete(id: String)
 
-    @Query(
-        "UPDATE books SET lastReadAt = :time, progressPercent = :percent, " +
+    @Query("UPDATE books SET lastReadAt = :time, progressPercent = :percent, " +
             "progressLabel = :label, finished = :finished WHERE id = :id"
     )
     suspend fun touch(id: String, time: Long, percent: Float, label: String, finished: Boolean)
+
+    @Query("UPDATE books SET groupId = :groupId WHERE id = :bookId")
+    suspend fun setGroup(bookId: String, groupId: String)
+
+    @Query("UPDATE books SET groupId = '' WHERE groupId = :groupId")
+    suspend fun clearGroup(groupId: String)
+}
+
+@Dao
+interface BookGroupDao {
+
+    @Query("SELECT * FROM book_groups ORDER BY createdAt ASC")
+    fun observeAll(): Flow<List<BookGroupEntity>>
+
+    @Query("SELECT * FROM book_groups ORDER BY createdAt ASC")
+    suspend fun all(): List<BookGroupEntity>
+
+    @Query("SELECT * FROM book_groups WHERE id = :id")
+    suspend fun find(id: String): BookGroupEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(group: BookGroupEntity)
+
+    @Query("DELETE FROM book_groups WHERE id = :id")
+    suspend fun delete(id: String)
 }
 
 @Dao

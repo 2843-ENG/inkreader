@@ -1,6 +1,7 @@
 package com.inkreader.app.ui.webdav
 
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -30,7 +32,9 @@ import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -65,7 +69,9 @@ import com.inkreader.app.data.webdav.RemoteEntry
 import com.inkreader.app.data.webdav.WebDavAccount
 import com.inkreader.app.ui.theme.SerifFamily
 import com.inkreader.app.util.FileUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -86,7 +92,18 @@ fun WebDavScreen(container: AppContainer) {
     var uploading by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
 
+    // 云端搜索：在当前目录及子文件夹里按名称查找
+    var searchOpen by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var searchHits by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
+    var searchScanning by remember { mutableStateOf(false) }
+    var searchScannedDirs by remember { mutableStateOf(0) }
+    var searchTruncated by remember { mutableStateOf(false) }
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var searchRetryKey by remember { mutableStateOf(0) }
+
     val localBooks by container.library.observeBooks().collectAsStateWithLifecycle(emptyList())
+    val searchingMode = searchOpen && query.isNotBlank()
 
     // 用户配置的地址可能自带子目录（如 https://dav.xxx.com/abc），
     // 这里把它拼进标题，避免永远只显示「根目录」让人以为配置没生效。
@@ -115,13 +132,138 @@ fun WebDavScreen(container: AppContainer) {
             }
     }
 
+    // 递归搜索：从当前目录开始逐层扫描子文件夹，结果边扫边出
+    LaunchedEffect(account?.id, path, query, searchOpen, reloadKey, searchRetryKey) {
+        val acc = account
+        val q = query.trim()
+        if (acc == null || !searchOpen || q.isEmpty()) {
+            searchHits = emptyList()
+            searchScanning = false
+            searchScannedDirs = 0
+            searchTruncated = false
+            searchError = null
+            return@LaunchedEffect
+        }
+        delay(280)
+        searchScanning = true
+        searchError = null
+        searchHits = emptyList()
+        searchScannedDirs = 0
+        searchTruncated = false
+        try {
+            val client = acc.client()
+            val queue = ArrayDeque<String>()
+            queue.add(path)
+            val visited = HashSet<String>()
+            val hits = ArrayList<RemoteEntry>()
+            var entriesSeen = 0
+            while (queue.isNotEmpty()) {
+                if (searchScannedDirs >= MAX_SEARCH_DIRS || entriesSeen >= MAX_SEARCH_ENTRIES) {
+                    searchTruncated = true
+                    break
+                }
+                val dir = queue.removeFirst()
+                if (!visited.add(dir)) continue
+                val listed = withContext(Dispatchers.IO) { runCatching { client.list(dir) } }
+                searchScannedDirs += 1
+                if (listed.isFailure) {
+                    // 起始目录失败直接报错；子目录无权限/已删除时跳过，继续扫其他目录
+                    if (dir == path) throw listed.exceptionOrNull() ?: RuntimeException("搜索失败")
+                    continue
+                }
+                val list = listed.getOrDefault(emptyList())
+                entriesSeen += list.size
+                val matched = list.filter { it.name.contains(q, ignoreCase = true) }
+                if (matched.isNotEmpty()) {
+                    hits.addAll(matched)
+                    searchHits = hits.toList()
+                }
+                list.filter { it.isDir }.forEach { queue.add(it.path) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            searchError = e.message ?: "搜索失败"
+        } finally {
+            searchScanning = false
+        }
+    }
+
+    val closeSearch = {
+        searchOpen = false
+        query = ""
+        searchHits = emptyList()
+        searchScanning = false
+        searchError = null
+    }
+
+    val openEntry: (RemoteEntry) -> Unit = { entry ->
+        if (entry.isDir) {
+            path = entry.path
+        } else {
+            val ext = FileUtils.extensionOf(entry.name)
+            if (ext != "epub" && ext != "txt") {
+                Toast.makeText(context, "只支持 EPUB / TXT", Toast.LENGTH_SHORT).show()
+            } else {
+                val acc = account
+                if (acc == null) {
+                    Toast.makeText(context, "请先在「云端」配置 WebDAV", Toast.LENGTH_SHORT).show()
+                } else {
+                    scope.launch {
+                        downloading = entry.path
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val temp = File(context.cacheDir, "dav_${System.currentTimeMillis()}.$ext")
+                                try {
+                                    acc.client().download(entry.path, temp)
+                                    container.library.importLocalFile(temp, entry.name, ext, entry.path)
+                                } finally {
+                                    runCatching { temp.delete() }
+                                }
+                            }
+                        }
+                        downloading = null
+                        result.onSuccess { r ->
+                            val msg = when (r) {
+                                is ImportResult.Success ->
+                                    if (r.replaced) "已更新《${r.book.title}》"
+                                    else "已导入《${r.book.title}》"
+                                is ImportResult.Failure -> "导入失败：${r.message}"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }.onFailure {
+                            Toast.makeText(
+                                context,
+                                "下载失败：${it.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Column(Modifier.fillMaxSize()) {
         WebDavHeader(
             account = account,
             pathLabel = pathLabel,
             canGoUp = path.isNotEmpty(),
+            searchOpen = searchOpen,
+            query = query,
+            onQueryChange = { query = it },
+            onToggleSearch = {
+                searchOpen = !searchOpen
+                if (!searchOpen) {
+                    query = ""
+                } else {
+                    searchHits = emptyList()
+                    searchError = null
+                }
+            },
             onBack = {
                 path = path.substringBeforeLast('/', "")
+                closeSearch()
             },
             onRefresh = { reloadKey++ },
             onConfig = { showConfig = true }
@@ -133,7 +275,27 @@ fun WebDavScreen(container: AppContainer) {
         }
 
         Box(Modifier.fillMaxSize()) {
-            when {
+            if (searchingMode) {
+                CloudSearchResults(
+                    query = query.trim(),
+                    rootPath = path,
+                    hits = searchHits,
+                    scanning = searchScanning,
+                    scannedDirs = searchScannedDirs,
+                    truncated = searchTruncated,
+                    error = searchError,
+                    busyPath = downloading,
+                    onOpen = { entry ->
+                        if (entry.isDir) {
+                            closeSearch()
+                            path = entry.path
+                        } else {
+                            openEntry(entry)
+                        }
+                    },
+                    onRetry = { searchRetryKey++ }
+                )
+            } else when {
                 loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(26.dp),
@@ -194,54 +356,7 @@ fun WebDavScreen(container: AppContainer) {
                         RemoteRow(
                             entry = entry,
                             busy = downloading == entry.path || uploading == entry.path,
-                            onClick = {
-                                if (entry.isDir) {
-                                    path = entry.path
-                                } else {
-                                    val ext = FileUtils.extensionOf(entry.name)
-                                    if (ext != "epub" && ext != "txt") {
-                                        Toast.makeText(context, "只支持 EPUB / TXT", Toast.LENGTH_SHORT)
-                                            .show()
-                                    } else {
-                                        scope.launch {
-                                            downloading = entry.path
-                                            val result = withContext(Dispatchers.IO) {
-                                                runCatching {
-                                                    val temp = File(
-                                                        context.cacheDir,
-                                                        "dav_${System.currentTimeMillis()}.$ext"
-                                                    )
-                                                    account!!.client().download(entry.path, temp)
-                                                    val imported = container.library.importLocalFile(
-                                                        temp,
-                                                        entry.name,
-                                                        ext,
-                                                        entry.path
-                                                    )
-                                                    temp.delete()
-                                                    imported
-                                                }
-                                            }
-                                            downloading = null
-                                            result.onSuccess { r ->
-                                                val msg = when (r) {
-                                                    is ImportResult.Success ->
-                                                        if (r.replaced) "已更新《${r.book.title}》"
-                                                        else "已导入《${r.book.title}》"
-                                                    is ImportResult.Failure -> "导入失败：${r.message}"
-                                                }
-                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                            }.onFailure {
-                                                Toast.makeText(
-                                                    context,
-                                                    "下载失败：${it.message}",
-                                                    Toast.LENGTH_LONG
-                                                ).show()
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            onClick = { openEntry(entry) }
                         )
                     }
                 }
@@ -323,6 +438,10 @@ private fun WebDavHeader(
     account: WebDavAccount?,
     pathLabel: String,
     canGoUp: Boolean,
+    searchOpen: Boolean,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onToggleSearch: () -> Unit,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
     onConfig: () -> Unit
@@ -359,6 +478,14 @@ private fun WebDavHeader(
                 )
             }
             if (account != null) {
+                IconButton(onClick = onToggleSearch) {
+                    Icon(
+                        imageVector = if (searchOpen) Icons.Rounded.Close else Icons.Outlined.Search,
+                        contentDescription = if (searchOpen) "关闭搜索" else "搜索",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
                 IconButton(onClick = onRefresh) {
                     Icon(
                         Icons.Outlined.Refresh,
@@ -375,6 +502,60 @@ private fun WebDavHeader(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp)
                 )
+            }
+        }
+
+        AnimatedVisibility(visible = account != null && searchOpen) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 20.dp, bottom = 10.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Outlined.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(9.dp))
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text(
+                            "搜索当前目录及子文件夹",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            fontSize = 13.sp
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = onQueryChange,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = 13.sp
+                        ),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    IconButton(
+                        onClick = { onQueryChange("") },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "清除",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.width(6.dp))
+                }
             }
         }
 
@@ -464,10 +645,146 @@ private fun ConnectGuide(onAdd: () -> Unit) {
 }
 
 @Composable
+private fun CloudSearchResults(
+    query: String,
+    rootPath: String,
+    hits: List<RemoteEntry>,
+    scanning: Boolean,
+    scannedDirs: Int,
+    truncated: Boolean,
+    error: String?,
+    busyPath: String?,
+    onOpen: (RemoteEntry) -> Unit,
+    onRetry: () -> Unit
+) {
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            when {
+                scanning -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.6.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (scannedDirs == 0) "正在搜索…"
+                        else "正在搜索… 已扫描 $scannedDirs 个文件夹",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.5.sp
+                    )
+                }
+                error == null -> {
+                    Text(
+                        text = buildString {
+                            append("找到 ${hits.size} 个结果")
+                            if (truncated) append("（文件夹较多，仅搜索了前 $scannedDirs 个）")
+                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        when {
+            error != null -> Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(36.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    Icons.Outlined.CloudOff,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(40.dp)
+                )
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    error,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                Spacer(Modifier.height(16.dp))
+                TextButton(onClick = onRetry) { Text("重试") }
+            }
+
+            hits.isEmpty() && !scanning -> Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(36.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    Icons.Outlined.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                    modifier = Modifier.size(36.dp)
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "没有找到「$query」",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "搜索范围：当前目录及其子文件夹",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    fontSize = 11.sp
+                )
+            }
+
+            else -> LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp)
+            ) {
+                items(hits, key = { it.path }) { entry ->
+                    RemoteRow(
+                        entry = entry,
+                        busy = busyPath == entry.path,
+                        onClick = { onOpen(entry) },
+                        location = locationOf(entry, rootPath)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 搜索结果里显示文件所在位置（相对当前目录）。 */
+private fun locationOf(entry: RemoteEntry, rootPath: String): String {
+    val parent = entry.path.substringBeforeLast('/', "")
+    return when {
+        parent.isEmpty() -> "根目录"
+        parent == rootPath -> "当前目录"
+        rootPath.isNotEmpty() && parent.startsWith("$rootPath/") ->
+            parent.removePrefix("$rootPath/")
+        else -> parent
+    }
+}
+
+private const val MAX_SEARCH_DIRS = 60
+private const val MAX_SEARCH_ENTRIES = 1500
+
+@Composable
 private fun RemoteRow(
     entry: RemoteEntry,
     busy: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    location: String? = null
 ) {
     Row(
         Modifier
@@ -492,6 +809,16 @@ private fun RemoteRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (!location.isNullOrBlank()) {
+                Text(
+                    text = location,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
             Row(Modifier.padding(top = 2.dp)) {
                 Text(
                     text = if (entry.isDir) "文件夹" else entry.displaySize,

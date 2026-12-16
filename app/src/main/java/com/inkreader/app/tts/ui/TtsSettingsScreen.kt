@@ -154,6 +154,38 @@ fun TtsSettingsScreen(
                     fontSize = 11.sp, modifier = Modifier.width(52.dp))
             }
 
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Spacer(Modifier.height(12.dp))
+
+            // ---- 预合成缓冲池 ----
+            SectionTitle("缓冲池大小")
+            Text("提前合成的段数，越大越流畅、占用内存/显存越多（3~10 段）",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Slider(
+                    value = prefs.bufferSize.toFloat().coerceIn(
+                        com.inkreader.app.tts.ReadAloudPreferences.MIN_BUFFER_SIZE.toFloat(),
+                        com.inkreader.app.tts.ReadAloudPreferences.MAX_BUFFER_SIZE.toFloat(),
+                    ),
+                    onValueChange = { v ->
+                        val n = kotlin.math.round(v).toInt().coerceIn(
+                            com.inkreader.app.tts.ReadAloudPreferences.MIN_BUFFER_SIZE,
+                            com.inkreader.app.tts.ReadAloudPreferences.MAX_BUFFER_SIZE,
+                        )
+                        store.updateReadAloud { p -> p.copy(bufferSize = n) }
+                    },
+                    valueRange = com.inkreader.app.tts.ReadAloudPreferences.MIN_BUFFER_SIZE.toFloat()..
+                        com.inkreader.app.tts.ReadAloudPreferences.MAX_BUFFER_SIZE.toFloat(),
+                    steps = com.inkreader.app.tts.ReadAloudPreferences.MAX_BUFFER_SIZE -
+                        com.inkreader.app.tts.ReadAloudPreferences.MIN_BUFFER_SIZE - 1,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("${prefs.bufferSize} 段", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp, modifier = Modifier.width(52.dp))
+            }
+
             Spacer(Modifier.height(40.dp))
         }
     }

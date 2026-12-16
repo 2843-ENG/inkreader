@@ -11,9 +11,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -26,15 +29,18 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -43,8 +49,11 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,9 +61,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +77,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +89,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.inkreader.app.AppContainer
 import com.inkreader.app.data.db.BookEntity
+import com.inkreader.app.data.db.BookGroupEntity
 import com.inkreader.app.data.repo.ImportResult
 import com.inkreader.app.reader.ReaderActivity
 import com.inkreader.app.ui.theme.SerifFamily
@@ -94,6 +107,7 @@ fun LibraryScreen(container: AppContainer) {
 
     val books by container.library.observeBooks().collectAsStateWithLifecycle(emptyList())
     val recent by container.library.observeRecent().collectAsStateWithLifecycle(null)
+    val groups by container.library.observeGroups().collectAsStateWithLifecycle(emptyList())
 
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
@@ -102,6 +116,21 @@ fun LibraryScreen(container: AppContainer) {
     var actionBook by remember { mutableStateOf<BookEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<BookEntity?>(null) }
     var infoTarget by remember { mutableStateOf<BookEntity?>(null) }
+
+    // null = 全部；"" = 未分组；其余为分组 id
+    var selectedGroupId by remember { mutableStateOf<String?>(null) }
+    var groupManagerOpen by remember { mutableStateOf(false) }
+    var groupEditor by remember { mutableStateOf<GroupEditorState?>(null) }
+    var deleteGroupTarget by remember { mutableStateOf<BookGroupEntity?>(null) }
+    var moveBook by remember { mutableStateOf<BookEntity?>(null) }
+
+    // 分组被删除后，如果正停留在该分组，回到「全部」
+    LaunchedEffect(groups, selectedGroupId) {
+        val id = selectedGroupId
+        if (id != null && id.isNotEmpty() && groups.none { it.id == id }) {
+            selectedGroupId = null
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -132,12 +161,33 @@ fun LibraryScreen(container: AppContainer) {
         }
     }
 
-    val filtered = remember(books, query) {
-        if (query.isBlank()) books
-        else books.filter {
+    val groupCounts = remember(books) { books.groupingBy { it.groupId }.eachCount() }
+
+    val scoped = remember(books, selectedGroupId) {
+        when (val id = selectedGroupId) {
+            null -> books
+            "" -> books.filter { it.groupId.isBlank() }
+            else -> books.filter { it.groupId == id }
+        }
+    }
+
+    val filtered = remember(scoped, query) {
+        if (query.isBlank()) scoped
+        else scoped.filter {
             it.title.contains(query, ignoreCase = true) ||
                 it.author.contains(query, ignoreCase = true)
         }
+    }
+
+    val selectedGroupName = when (selectedGroupId) {
+        null -> null
+        "" -> "未分组"
+        else -> groups.firstOrNull { it.id == selectedGroupId }?.name ?: "全部书籍"
+    }
+    val sectionTitle = when {
+        query.isNotBlank() -> "搜索结果"
+        selectedGroupName != null -> selectedGroupName
+        else -> "全部书籍"
     }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -183,7 +233,20 @@ fun LibraryScreen(container: AppContainer) {
                     )
                 }
 
-                if (recent != null && !searching) {
+                if (books.isNotEmpty() || groups.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        GroupBar(
+                            groups = groups,
+                            counts = groupCounts,
+                            total = books.size,
+                            selectedGroupId = selectedGroupId,
+                            onSelect = { selectedGroupId = it },
+                            onManage = { groupManagerOpen = true }
+                        )
+                    }
+                }
+
+                if (recent != null && !searching && query.isBlank() && selectedGroupId == null) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         ContinueReadingCard(
                             book = recent!!,
@@ -204,11 +267,14 @@ fun LibraryScreen(container: AppContainer) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = if (query.isBlank()) "全部书籍" else "搜索结果",
+                                text = sectionTitle,
                                 color = MaterialTheme.colorScheme.onBackground,
                                 fontFamily = SerifFamily,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 16.sp
+                                fontSize = 16.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
@@ -240,6 +306,15 @@ fun LibraryScreen(container: AppContainer) {
                                 )
                             )
                         })
+                    }
+                } else if (filtered.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        LibraryHint(
+                            title = if (query.isNotBlank()) "没有找到「${query.trim()}」"
+                            else "「${selectedGroupName ?: ""}」里还没有书",
+                            subtitle = if (query.isNotBlank()) "换个关键词，或切换分组再试试"
+                            else "长按任意书籍，选择「移动到分组」"
+                        )
                     }
                 }
             }
@@ -293,6 +368,10 @@ fun LibraryScreen(container: AppContainer) {
                     ActionRow(Icons.Outlined.Info, "书籍信息") {
                         actionBook = null
                         infoTarget = target
+                    }
+                    ActionRow(Icons.Outlined.FolderOpen, "移动到分组") {
+                        actionBook = null
+                        moveBook = target
                     }
                     ActionRow(Icons.Outlined.CloudUpload, "上传到云端") {
                         actionBook = null
@@ -382,6 +461,523 @@ fun LibraryScreen(container: AppContainer) {
                 TextButton(onClick = { infoTarget = null }) { Text("好") }
             },
             containerColor = MaterialTheme.colorScheme.surface
+        )
+    }
+
+    // ---- 分组管理 ----
+    if (groupManagerOpen) {
+        GroupManagerDialog(
+            groups = groups,
+            counts = groupCounts,
+            onDismiss = { groupManagerOpen = false },
+            onNew = { groupEditor = GroupEditorState() },
+            onRename = { group ->
+                groupEditor = GroupEditorState(groupId = group.id, initialName = group.name)
+            },
+            onDelete = { group ->
+                groupManagerOpen = false
+                deleteGroupTarget = group
+            }
+        )
+    }
+
+    if (groupEditor != null) {
+        val state = groupEditor!!
+        val existingNames = groups.filter { it.id != state.groupId }.map { it.name }
+        GroupEditorDialog(
+            state = state,
+            onDismiss = { groupEditor = null },
+            onConfirm = { raw ->
+                val name = raw.trim()
+                when {
+                    name.isEmpty() ->
+                        Toast.makeText(context, "请输入分组名称", Toast.LENGTH_SHORT).show()
+                    name == "全部" || name == "未分组" ->
+                        Toast.makeText(context, "「$name」是保留名称，换一个吧", Toast.LENGTH_SHORT).show()
+                    existingNames.any { it.equals(name, ignoreCase = true) } ->
+                        Toast.makeText(context, "已有同名分组", Toast.LENGTH_SHORT).show()
+                    else -> {
+                        groupEditor = null
+                        scope.launch {
+                            val gid = state.groupId
+                            if (gid == null) {
+                                val created = container.library.createGroup(name)
+                                val assignTo = state.assignBookId
+                                if (assignTo != null) {
+                                    container.library.setBookGroup(assignTo, created.id)
+                                    Toast.makeText(
+                                        context,
+                                        "已新建分组「$name」并移入",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        "已创建分组「$name」",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            } else {
+                                container.library.renameGroup(gid, name)
+                                Toast.makeText(
+                                    context,
+                                    "已重命名为「$name」",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    if (moveBook != null) {
+        val target = moveBook!!
+        MoveToGroupDialog(
+            book = target,
+            groups = groups,
+            counts = groupCounts,
+            onDismiss = { moveBook = null },
+            onPick = { groupId ->
+                moveBook = null
+                scope.launch {
+                    val effective = container.library.setBookGroup(target.id, groupId)
+                    val label = if (effective.isEmpty()) "未分组"
+                    else groups.firstOrNull { it.id == effective }?.name ?: "分组"
+                    Toast.makeText(context, "已移动到「$label」", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onCreateNew = {
+                moveBook = null
+                groupEditor = GroupEditorState(assignBookId = target.id)
+            }
+        )
+    }
+
+    if (deleteGroupTarget != null) {
+        val group = deleteGroupTarget!!
+        val count = groupCounts[group.id] ?: 0
+        AlertDialog(
+            onDismissRequest = { deleteGroupTarget = null },
+            title = { Text("删除分组？", fontFamily = SerifFamily, fontSize = 17.sp) },
+            text = {
+                Text(
+                    if (count > 0) {
+                        "删除「${group.name}」后，组内的 $count 本书会移到「未分组」，书籍本身不会被删除。"
+                    } else {
+                        "删除「${group.name}」后，组内书籍会移到「未分组」。"
+                    },
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteGroupTarget = null
+                    if (selectedGroupId == group.id) selectedGroupId = null
+                    scope.launch {
+                        container.library.deleteGroup(group.id)
+                        Toast.makeText(context, "已删除分组", Toast.LENGTH_SHORT).show()
+                    }
+                }) {
+                    Text("删除分组", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteGroupTarget = null }) { Text("取消") }
+            },
+            containerColor = MaterialTheme.colorScheme.surface
+        )
+    }
+}
+
+private data class GroupEditorState(
+    /** null 表示新建分组，否则为被重命名的分组 id。 */
+    val groupId: String? = null,
+    val initialName: String = "",
+    /** 新建分组后顺便把这本书移进去（从「移动到分组」里新建时使用）。 */
+    val assignBookId: String? = null
+)
+
+@Composable
+private fun GroupBar(
+    groups: List<BookGroupEntity>,
+    counts: Map<String, Int>,
+    total: Int,
+    selectedGroupId: String?,
+    onSelect: (String?) -> Unit,
+    onManage: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(top = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GroupChip(
+            label = "全部",
+            count = total,
+            selected = selectedGroupId == null,
+            onClick = { onSelect(null) }
+        )
+        groups.forEach { group ->
+            GroupChip(
+                label = group.name,
+                count = counts[group.id] ?: 0,
+                selected = selectedGroupId == group.id,
+                onClick = { onSelect(group.id) }
+            )
+        }
+        val ungrouped = counts[""] ?: 0
+        if (ungrouped > 0 || selectedGroupId == "") {
+            GroupChip(
+                label = "未分组",
+                count = ungrouped,
+                selected = selectedGroupId == "",
+                onClick = { onSelect("") }
+            )
+        }
+        GroupChip(
+            label = "管理分组",
+            count = null,
+            selected = false,
+            leadingIcon = Icons.Outlined.Edit,
+            onClick = onManage
+        )
+    }
+}
+
+@Composable
+private fun GroupChip(
+    label: String,
+    count: Int?,
+    selected: Boolean,
+    onClick: () -> Unit,
+    leadingIcon: ImageVector? = null
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val theme = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(
+                if (selected) primary.copy(alpha = 0.14f)
+                else theme.surfaceVariant.copy(alpha = 0.55f)
+            )
+            .border(
+                width = if (selected) 1.dp else 0.dp,
+                color = if (selected) primary else Color.Transparent,
+                shape = RoundedCornerShape(50)
+            )
+            .clickableNoRipple(onClick)
+            .padding(horizontal = 13.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (leadingIcon != null) {
+            Icon(
+                leadingIcon,
+                contentDescription = null,
+                tint = if (selected) primary else theme.onSurfaceVariant,
+                modifier = Modifier.size(13.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(
+            text = label,
+            color = if (selected) primary else theme.onSurface,
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (count != null) {
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = "$count",
+                color = if (selected) primary.copy(alpha = 0.75f)
+                else theme.onSurfaceVariant.copy(alpha = 0.8f),
+                fontSize = 10.5.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun MoveToGroupDialog(
+    book: BookEntity,
+    groups: List<BookGroupEntity>,
+    counts: Map<String, Int>,
+    onDismiss: () -> Unit,
+    onPick: (String) -> Unit,
+    onCreateNew: () -> Unit
+) {
+    val theme = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("移动到分组", fontFamily = SerifFamily, fontSize = 17.sp) },
+        text = {
+            Column {
+                Text(
+                    text = "《${book.title}》",
+                    color = theme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+                LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                    item {
+                        GroupOptionRow(
+                            label = "未分组",
+                            hint = "${counts[""] ?: 0} 本",
+                            selected = book.groupId.isBlank(),
+                            onClick = { onPick("") }
+                        )
+                    }
+                    items(groups, key = { it.id }) { group ->
+                        GroupOptionRow(
+                            label = group.name,
+                            hint = "${counts[group.id] ?: 0} 本",
+                            selected = book.groupId == group.id,
+                            onClick = { onPick(group.id) }
+                        )
+                    }
+                    item {
+                        HorizontalDivider(
+                            color = theme.outlineVariant,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickableNoRipple(onCreateNew)
+                                .padding(vertical = 11.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Outlined.Add,
+                                contentDescription = null,
+                                tint = theme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text("新建分组并移入…", color = theme.primary, fontSize = 13.5.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+        containerColor = theme.surface
+    )
+}
+
+@Composable
+private fun GroupOptionRow(
+    label: String,
+    hint: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val theme = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickableNoRipple(onClick)
+            .padding(vertical = 11.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = if (selected) theme.primary else theme.onSurface,
+            fontSize = 13.5.sp,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Text(hint, color = theme.onSurfaceVariant, fontSize = 11.sp)
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+            if (selected) {
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = "已选中",
+                    tint = theme.primary,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupManagerDialog(
+    groups: List<BookGroupEntity>,
+    counts: Map<String, Int>,
+    onDismiss: () -> Unit,
+    onNew: () -> Unit,
+    onRename: (BookGroupEntity) -> Unit,
+    onDelete: (BookGroupEntity) -> Unit
+) {
+    val theme = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("分组管理", fontFamily = SerifFamily, fontSize = 17.sp) },
+        text = {
+            Column {
+                if (groups.isEmpty()) {
+                    Text(
+                        "还没有分组。\n新建分组后，长按书籍即可把它移到分组里。",
+                        color = theme.onSurfaceVariant,
+                        fontSize = 12.5.sp,
+                        lineHeight = 19.sp,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                        items(groups, key = { it.id }) { group ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = group.name,
+                                        color = theme.onSurface,
+                                        fontSize = 13.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${counts[group.id] ?: 0} 本书",
+                                        color = theme.onSurfaceVariant,
+                                        fontSize = 10.5.sp,
+                                        modifier = Modifier.padding(top = 1.dp)
+                                    )
+                                }
+                                IconButton(onClick = { onRename(group) }) {
+                                    Icon(
+                                        Icons.Outlined.Edit,
+                                        contentDescription = "重命名",
+                                        tint = theme.onSurfaceVariant,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                                IconButton(onClick = { onDelete(group) }) {
+                                    Icon(
+                                        Icons.Outlined.DeleteOutline,
+                                        contentDescription = "删除分组",
+                                        tint = theme.error.copy(alpha = 0.8f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(
+                    color = theme.outlineVariant,
+                    modifier = Modifier.padding(vertical = 6.dp)
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickableNoRipple(onNew)
+                        .padding(vertical = 10.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Outlined.Add,
+                        contentDescription = null,
+                        tint = theme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("新建分组", color = theme.primary, fontSize = 13.5.sp)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        },
+        containerColor = theme.surface
+    )
+}
+
+@Composable
+private fun GroupEditorDialog(
+    state: GroupEditorState,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var name by remember(state) { mutableStateOf(state.initialName) }
+    val isNew = state.groupId == null
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (isNew) "新建分组" else "重命名分组",
+                fontFamily = SerifFamily,
+                fontSize = 17.sp
+            )
+        },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { if (it.length <= 20) name = it },
+                label = { Text("分组名称", fontSize = 12.sp) },
+                placeholder = { Text("如：小说、专业书、待读", fontSize = 12.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(name) }) {
+                Text(if (isNew) "创建" else "保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+        containerColor = MaterialTheme.colorScheme.surface
+    )
+}
+
+@Composable
+private fun LibraryHint(title: String, subtitle: String) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 44.dp, bottom = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = title,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 13.5.sp,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 32.dp)
+        )
+        Spacer(Modifier.height(7.dp))
+        Text(
+            text = subtitle,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            fontSize = 11.5.sp,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 32.dp)
         )
     }
 }

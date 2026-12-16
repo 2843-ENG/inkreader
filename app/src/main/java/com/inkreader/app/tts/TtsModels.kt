@@ -100,7 +100,11 @@ data class ReadAloudPreferences(
     val speed: Float = 1f,
     val pitch: Float = 1f,
     val autoNextChapter: Boolean = false,
-    val readChunkSize: Int = 150
+    val readChunkSize: Int = 150,
+    /** 预合成缓冲池大小：1 条在播 + 最多 bufferSize 条已合成待播。范围 3~10。 */
+    val bufferSize: Int = DEFAULT_BUFFER_SIZE,
+    /** 手动翻页离开朗读位置时是否自动暂停朗读（回顾前文时不打扰）。 */
+    val pauseOnManualTurn: Boolean = false
 ) {
     fun toJson(): String = JSONObject().apply {
         put("engineId", engineId)
@@ -109,9 +113,15 @@ data class ReadAloudPreferences(
         put("pitch", pitch.toDouble())
         put("autoNextChapter", autoNextChapter)
         put("readChunkSize", readChunkSize)
+        put("bufferSize", bufferSize.coerceIn(MIN_BUFFER_SIZE, MAX_BUFFER_SIZE))
+        put("pauseOnManualTurn", pauseOnManualTurn)
     }.toString()
 
     companion object {
+        const val MIN_BUFFER_SIZE = 3
+        const val MAX_BUFFER_SIZE = 10
+        const val DEFAULT_BUFFER_SIZE = 3
+
         fun fromJson(json: String): ReadAloudPreferences = runCatching {
             val o = JSONObject(json)
             ReadAloudPreferences(
@@ -120,7 +130,10 @@ data class ReadAloudPreferences(
                 speed = o.optDouble("speed", 1.0).toFloat(),
                 pitch = o.optDouble("pitch", 1.0).toFloat(),
                 autoNextChapter = o.optBoolean("autoNextChapter", false),
-                readChunkSize = o.optInt("readChunkSize", 150).coerceIn(40, 300)
+                readChunkSize = o.optInt("readChunkSize", 150).coerceIn(40, 300),
+                bufferSize = o.optInt("bufferSize", DEFAULT_BUFFER_SIZE)
+                    .coerceIn(MIN_BUFFER_SIZE, MAX_BUFFER_SIZE),
+                pauseOnManualTurn = o.optBoolean("pauseOnManualTurn", false)
             )
         }.getOrDefault(ReadAloudPreferences())
     }

@@ -257,6 +257,8 @@
     ensureInit();
     mode = 'epub';
     epubDocs = [];
+    epubUnitsCache = {};
+    clearSpeakingAnchor();
     elEpub.classList.remove('hidden');
     elTxt.classList.add('hidden');
     // 手势统一交给外层 tap-layer：
@@ -377,6 +379,7 @@
       epubState.chapter = chapterOfHref(loc.start.href);
       call('onChapter', epubState.chapter);
       reportProgress();
+      notifyViewChanged();
     });
 
     r.on('rendered', function () {
@@ -551,6 +554,7 @@
       elFlow.classList.remove('no-anim');
     });
     updateTxtPercent();
+    notifyViewChanged();
   }
 
   function findPageOfChar(offset) {
@@ -629,35 +633,81 @@
 
   /* ========================= 翻页 ========================= */
 
-  function nextPage() {
-    if (mode === 'epub') {
+  /** 等待 epubState.cfi 从 beforeCfi 变成新值（relocated 事件是异步派发的）。 */
+  function waitCfiChanged(beforeCfi, timeoutMs) {
+    return new Promise(function (resolve) {
+      var t0 = Date.now();
+      (function poll() {
+        if (epubState.cfi && epubState.cfi !== beforeCfi) { resolve(true); return; }
+        if (Date.now() - t0 >= timeoutMs) { resolve(false); return; }
+        setTimeout(poll, 40);
+      })();
+    });
+  }
+
+  /**
+   * EPUB 异步翻页：等 epub.js 真正翻完（含跨章加载 iframe）再 resolve。
+   * 旧实现用固定 420ms 定时器判断「没翻动就手动跳下一个 spine」，
+   * 跨章时新章节 iframe 还没加载完就被误判成章末，导致 TTS 读不完下一章。
+   */
+  function epubNextPageAsync() {
+    return new Promise(function (resolve) {
       var r = epubState.rendition;
       var book = epubState.book;
-      if (!r) return false;
-      // epub.js 的 rendition.next() 返回 reportLocation 的结果（恒为 undefined），
-      // 只能靠翻页前后 CFI 是否变化判断有没有真的翻动。
-      var before = epubState.cfi;
+      if (!r) { resolve(false); return; }
+      var beforeCfi = epubState.cfi;
       var beforeIdx = epubState.spineIndex;
-      try {
-        r.next();
-      } catch (e) { /* ignore */ }
-      clearTimeout(edgeTimer);
-      edgeTimer = setTimeout(function () {
-        if (epubState.cfi !== before) return;
-        // 章内已到末页：epub.js 的 scrollLeft 越界会被 WebView 回弹成 0，
-        // 表现就是「在同一章里循环」，所以这里手动跳到下一个 spine 项。
-        if (book && book.spine) {
-          var nextIdx = (typeof beforeIdx === 'number' ? beforeIdx : -1) + 1;
-          if (nextIdx >= 0 && nextIdx < book.spine.length) {
-            var item = book.spine.get(nextIdx);
-            if (item && item.href) {
-              r.display(item.href);
-              return;
-            }
-          }
+      var settled = false;
+      function finish(ok) {
+        if (settled) return;
+        settled = true;
+        resolve(!!ok);
+      }
+      function displaySpine(idx, timeoutMs) {
+        return new Promise(function (res) {
+          if (!book || !book.spine || idx < 0 || idx >= book.spine.length) { res(false); return; }
+          var item = null;
+          try { item = book.spine.get(idx); } catch (e) { item = null; }
+          if (!item || !item.href) { res(false); return; }
+          var p = null;
+          try { p = r.display(item.href); } catch (e) { p = null; }
+          Promise.resolve(p).then(function () {
+            return waitCfiChanged(beforeCfi, timeoutMs || 2500);
+          }).then(function (ok) { res(ok); }, function () { res(false); });
+        });
+      }
+
+      var next = null;
+      try { next = r.next(); } catch (e) { next = null; }
+      Promise.resolve(next).then(function () {
+        // reportLocation 在下一帧才派发 relocated，这里等 CFI 实际变化
+        return waitCfiChanged(beforeCfi, 900);
+      }).then(function (changed) {
+        if (changed) { finish(true); return; }
+        // epub.js 自己没翻动（章末或 scrollLeft 越界回弹）：手动跳到下一个 spine 项
+        var nextIdx = (typeof beforeIdx === 'number' ? beforeIdx : -1) + 1;
+        if (book && book.spine && nextIdx >= 0 && nextIdx < book.spine.length) {
+          displaySpine(nextIdx, 2500).then(function (ok) {
+            if (ok) { finish(true); return; }
+            call('onEdge', 'end');
+            finish(false);
+          });
+          return;
         }
         call('onEdge', 'end');
-      }, 420);
+        finish(false);
+      }, function () {
+        call('onEdge', 'end');
+        finish(false);
+      });
+    });
+  }
+
+  function nextPage() {
+    if (mode === 'epub') {
+      if (!epubState.rendition) return false;
+      // 异步翻页，结果由 epubNextPageAsync 内部处理（含到书尾的 onEdge 提示）
+      epubNextPageAsync();
       return true;
     }
     if (mode === 'txt') {
@@ -741,6 +791,7 @@
   function slideTo(page) {
     var w = elClip.clientWidth;
     elFlow.style.transform = 'translateX(' + (-page * w) + 'px)';
+    notifyViewChanged();
   }
 
   /* ========================= 进度 ========================= */
@@ -785,114 +836,558 @@
     return JSON.stringify(getProgressObject());
   }
 
-  /**
-   * 取当前「正在看的这一页」的纯文本，供语音朗读使用。
-   * TXT：取与可视裁剪区相交的段落；EPUB：取当前 rendition 可见的 iframe 正文。
-   * 返回 JSON 字符串：{ title, text }。
-   */
-  function getVisibleText() {
-    var title = '';
-    var text = '';
-    try {
-      if (mode === 'txt') {
-        title = txtState.chunkTitle || '';
-        var clipRect = elClip.getBoundingClientRect();
-        var ps = elFlow.querySelectorAll('p');
-        var picked = [];
-        for (var i = 0; i < ps.length; i++) {
-          var p = ps[i];
-          var r = p.getBoundingClientRect();
-          // CSS 多栏：只有落在当前可视横向窗口内的段落才算「当前页」
-          if (r.width > 0 && r.right > clipRect.left + 1 && r.left < clipRect.right - 1) {
-            var t = (p.textContent || '').replace(/\u200b/g, '').trim();
-            if (t) picked.push(t);
-          }
-        }
-        text = picked.join('\n');
-      } else if (mode === 'epub') {
-        title = epubState.chapter || '';
-        var r = epubState.rendition;
-        var doc = null;
-        if (r && r.getRange) {
-          try {
-            var range = r.getRange();
-            if (range && range.start && range.start.container) {
-              var node = range.start.container;
-              doc = (node.ownerDocument) || (node.nodeType === 9 ? node : null);
-            }
-          } catch (e) { /* ignore */ }
-        }
-        if (!doc && epubDocs.length) doc = epubDocs[epubDocs.length - 1];
-        if (doc) {
-          var body = doc.body || (doc.documentElement && doc.documentElement.querySelector('body'));
-          if (body) {
-            var blocks = body.querySelectorAll('p, h1, h2, h3, h4, li, blockquote');
-            var parts = [];
-            for (var j = 0; j < blocks.length; j++) {
-              var s = (blocks[j].textContent || '').trim();
-              if (s) parts.push(s);
-            }
-            text = parts.join('\n') || (body.textContent || '').trim();
-          }
-        }
-      }
-    } catch (e) {
-      text = '';
-    }
-    return JSON.stringify({ title: title, text: text || '' });
+  /* ========================= 朗读定位（锚点） ========================= */
+
+  var SKIP_TAGS = {
+    IMG: 1, SVG: 1, SCRIPT: 1, STYLE: 1, AUDIO: 1, VIDEO: 1, NOSCRIPT: 1,
+    HEAD: 1, LINK: 1, META: 1, TITLE: 1, IFRAME: 1, CANVAS: 1, OBJECT: 1, EMBED: 1
+  };
+
+  function cleanBlockText(s) {
+    return (s || '').replace(/\u200b/g, '').replace(/\s+/g, ' ').trim();
   }
 
-  /* ========================= 朗读高亮 ========================= */
-  var speakingNodes = [];
+  /** 元素自身是否直接包含可见文字。 */
+  function isLeafTextBlock(el) {
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3 && /\S/.test(n.nodeValue || '')) return true;
+    }
+    return false;
+  }
+
+  function hasLeafBlockDescendant(el) {
+    var kids = el.children;
+    if (!kids) return false;
+    for (var i = 0; i < kids.length; i++) {
+      var c = kids[i];
+      var tag = (c.tagName || '').toUpperCase();
+      if (SKIP_TAGS[tag]) continue;
+      if (isLeafTextBlock(c)) return true;
+      if (hasLeafBlockDescendant(c)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 朗读文本源与屏幕解耦：
+   *  - 每章按「自然段」切成若干朗读单元（unit），每个单元带一个稳定的锚点
+   *    （EPUB 用段落起始处的 CFI，TXT 用 chunk 索引 + 字符偏移）；
+   *  - 朗读进度只跟单元走；屏幕由 ensureAnchorVisible 做绝对定位（幂等、可前可后）；
+   *  - 用户手动翻页只改屏幕，不影响朗读位置。
+   */
+
+  var CONTAINER_TAGS = {
+    DIV: 1, SECTION: 1, ARTICLE: 1, BLOCKQUOTE: 1, UL: 1, OL: 1, LI: 1,
+    TABLE: 1, TR: 1, TD: 1, TH: 1, P: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1,
+    DL: 1, DT: 1, DD: 1, FIGURE: 1, FIGCAPTION: 1, ASIDE: 1, HEADER: 1,
+    FOOTER: 1, MAIN: 1, NAV: 1, PRE: 1
+  };
+
+  var BLOCK_TAGS = {
+    P: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, LI: 1,
+    BLOCKQUOTE: 1, TD: 1, TH: 1, DT: 1, DD: 1, PRE: 1, FIGCAPTION: 1
+  };
+
+  var epubUnitsCache = {};
+  var speakingEl = null;
   var SPEAK_COLOR = '#e0432b'; // 朗读中的段落文字变红
 
-  function normalizeText(s) {
-    return (s || '').replace(/\s+/g, '').replace(/\u200b/g, '');
+  function notifyViewChanged() {
+    call('onViewChanged');
   }
 
-  function clearSpeakingText() {
-    for (var i = 0; i < speakingNodes.length; i++) {
-      var n = speakingNodes[i];
-      if (n && n.style) {
-        n.style.color = n.__speakPrevColor || '';
-        n.style.fontWeight = n.__speakPrevWeight || '';
-        try { delete n.__speakPrevColor; delete n.__speakPrevWeight; } catch (e) {}
-      }
+  function hasContainerDescendant(el) {
+    var kids = el.children;
+    if (!kids) return false;
+    for (var i = 0; i < kids.length; i++) {
+      var c = kids[i];
+      var tag = (c.tagName || '').toUpperCase();
+      if (SKIP_TAGS[tag]) continue;
+      if (CONTAINER_TAGS[tag]) return true;
+      if (hasContainerDescendant(c)) return true;
     }
-    speakingNodes = [];
+    return false;
   }
 
-  /** 把当前正在朗读的段落变红；text 为 null/空则清除高亮。 */
-  function setSpeakingText(text) {
-    clearSpeakingText();
-    if (!text) return;
-    var target = normalizeText(text);
-    if (!target) return;
-    var roots = [];
-    if (mode === 'txt' && elFlow) roots.push(elFlow);
-    if (mode === 'epub') {
-      for (var d = 0; d < epubDocs.length; d++) {
-        if (epubDocs[d] && epubDocs[d].body) roots.push(epubDocs[d].body);
+  /** 按文档顺序收集自然段：{ el, text }。行内标签（span/em/a…）不拆段。 */
+  function collectTextBlocks(parent, out) {
+    var kids = parent.childNodes;
+    for (var i = 0; i < kids.length; i++) {
+      var n = kids[i];
+      if (n.nodeType !== 1) continue;
+      var tag = (n.tagName || '').toUpperCase();
+      if (SKIP_TAGS[tag]) continue;
+      if (CONTAINER_TAGS[tag] && hasContainerDescendant(n)) {
+        collectTextBlocks(n, out);
+        continue;
       }
+      var t = cleanBlockText(n.textContent || '');
+      if (t) out.push({ el: n, text: t });
     }
-    var sels = 'p, h1, h2, h3, h4, li, blockquote';
-    for (var r = 0; r < roots.length; r++) {
-      var nodes = roots[r].querySelectorAll(sels);
-      for (var i = 0; i < nodes.length; i++) {
-        var node = nodes[i];
-        var nodeText = normalizeText(node.textContent || '');
-        if (!nodeText) continue;
-        // 段落即朗读段：完全相等或互为前缀（朗读分段可能比段落短）
-        if (nodeText === target || nodeText.indexOf(target) === 0 || target.indexOf(nodeText) === 0) {
-          if (!node.style) continue;
-          node.__speakPrevColor = node.style.color;
-          node.__speakPrevWeight = node.style.fontWeight;
-          node.style.color = SPEAK_COLOR;
-          node.style.fontWeight = '600';
-          speakingNodes.push(node);
+  }
+
+  /** 从 CFI 起点节点回溯到它所属的段落块元素。 */
+  function blockElementOf(node) {
+    var el = node && node.nodeType === 3 ? node.parentElement : node;
+    if (!el || el.nodeType !== 1) return null;
+    var cur = el;
+    var leaf = null;
+    while (cur && cur.nodeType === 1) {
+      var tag = (cur.tagName || '').toUpperCase();
+      if (tag === 'BODY' || tag === 'HTML') break;
+      if (BLOCK_TAGS[tag]) return cur;
+      if (!leaf && isLeafTextBlock(cur)) leaf = cur;
+      cur = cur.parentElement;
+    }
+    return leaf || el;
+  }
+
+  /* ---------- 锚点可见性 / 绝对导航 ---------- */
+
+  /**
+   * EPUB 当前页几何信息：可见 iframe 文档 + 相对 iframe 的可见横向窗口。
+   * epub.js 默认管理器把整章排版在一个超宽 iframe 里，靠外层容器横向滚动分页。
+   */
+  function epubViewWindow() {
+    var title = epubState.chapter || '';
+    var r = epubState.rendition;
+    var mgr = r && r.manager;
+    var view = null;
+    try {
+      if (mgr && typeof mgr.visible === 'function') {
+        var vis = mgr.visible();
+        if (vis && vis.length) view = vis[0];
+      }
+    } catch (e) { view = null; }
+    if (!view) {
+      try {
+        var views = mgr && mgr.views;
+        var arr = views && (views._views || views);
+        if (arr && arr.length) {
+          for (var i = 0; i < arr.length; i++) {
+            if (arr[i] && arr[i].displayed) { view = arr[i]; break; }
+          }
         }
+      } catch (e) { /* ignore */ }
+    }
+    var doc = view && view.contents && view.contents.document;
+    var iframeRect = null;
+    try { iframeRect = view && view.iframe && view.iframe.getBoundingClientRect(); } catch (e) {}
+    var stageRect = elEpub ? elEpub.getBoundingClientRect() : null;
+    if (doc && iframeRect && stageRect && iframeRect.width > 0 && stageRect.width > 0) {
+      var body = doc.body || doc.documentElement;
+      if (body) {
+        // iframe 视口坐标 = 主文档坐标 - iframe 左上角
+        var visLeft = stageRect.left - iframeRect.left;
+        var visRight = stageRect.right - iframeRect.left;
+        return { doc: doc, root: body, visLeft: visLeft, visRight: visRight, title: title };
       }
     }
+    return { doc: doc, root: null, visLeft: 0, visRight: 0, title: title };
+  }
+
+  /** 解析 EPUB 锚点：返回段落块元素、段落起点字符矩形、当前可见窗口。 */
+  function epubAnchorInfo(anchor) {
+    if (!anchor || anchor.t !== 'epub') return null;
+    if (anchor.s !== epubState.spineIndex) return null;
+    var r = epubState.rendition;
+    if (!r) return null;
+    var range = null;
+    try { range = r.getRange(anchor.cfi); } catch (e) { range = null; }
+    if (!range || !range.startContainer) return null;
+    var win = epubViewWindow();
+    if (!win || !win.root) return null;
+    var block = blockElementOf(range.startContainer);
+    if (!block || block.ownerDocument !== win.doc) return null;
+    var rect = null;
+    try {
+      var sc = range.startContainer;
+      var so = range.startOffset || 0;
+      if (sc.nodeType === 3) {
+        var len = (sc.nodeValue || '').length;
+        var a = Math.min(Math.max(so, 0), Math.max(0, len - 1));
+        var b = Math.min(len, a + 1);
+        var rr = sc.ownerDocument.createRange();
+        rr.setStart(sc, a);
+        rr.setEnd(sc, b);
+        rect = rr.getBoundingClientRect();
+      }
+    } catch (e) { rect = null; }
+    if (!rect || (rect.width <= 0 && rect.height <= 0)) {
+      try { rect = block.getBoundingClientRect(); } catch (e2) { rect = null; }
+    }
+    if (!rect) return null;
+    return { el: block, rect: rect, win: win };
+  }
+
+  function isAnchorVisible(anchor) {
+    if (!anchor) return false;
+    try {
+      if (anchor.t === 'epub') {
+        var info = epubAnchorInfo(anchor);
+        if (!info) return false;
+        return info.rect.right > info.win.visLeft + 0.5 && info.rect.left < info.win.visRight - 0.5;
+      }
+      if (anchor.t === 'txt') {
+        if (anchor.c !== txtState.chunkIndex) return false;
+        return findPageOfChar(anchor.o || 0) === txtState.page;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  function txtEnsureAnchorVisible(anchor) {
+    var ci = clamp(anchor.c, 0, Math.max(0, txtState.chunkCount - 1));
+    if (ci !== txtState.chunkIndex) {
+      return !!loadChunk(ci, Math.max(0, anchor.o || 0));
+    }
+    var pg = findPageOfChar(anchor.o || 0);
+    if (pg === txtState.page) return true;
+    txtState.page = clamp(pg, 0, Math.max(0, txtState.pages - 1));
+    try { elFlow.classList.add('no-anim'); } catch (e) { /* ignore */ }
+    slideTo(txtState.page);
+    updateTxtPercent();
+    reportProgress();
+    requestAnimationFrame(function () {
+      try { elFlow.classList.remove('no-anim'); } catch (e) { /* ignore */ }
+    });
+    return true;
+  }
+
+  function epubEnsureAnchorVisible(anchor) {
+    return new Promise(function (resolve) {
+      if (isAnchorVisible(anchor)) { resolve(true); return; }
+      var r = epubState.rendition;
+      var book = epubState.book;
+      if (!r || !anchor || !anchor.cfi) { resolve(false); return; }
+      var done = false;
+      function finish(ok) {
+        if (done) return;
+        done = true;
+        resolve(!!ok);
+      }
+
+      // 在当前已渲染的章节里按几何滚到锚点所在页。
+      // 不用 rendition.display(cfi)：epub.js 对「已渲染章节内的 CFI」用的是相对滚动，
+      // 滚动基准算错时会落到错误页；这里直接按可见窗口宽度算出目标页偏移。
+      function scrollToAnchor() {
+        var info = epubAnchorInfo(anchor);
+        if (!info) return false;
+        var w = info.win.visRight - info.win.visLeft;
+        if (!(w > 0)) return false;
+        var page = Math.floor((info.rect.left + 1) / w);
+        var delta = page * w - info.win.visLeft;
+        if (Math.abs(delta) > 1) {
+          var mgr = r.manager;
+          var container = mgr && mgr.container;
+          if (container) container.scrollLeft = container.scrollLeft + delta;
+        }
+        return true;
+      }
+
+      function pollVisible(t0, maxMs) {
+        if (isAnchorVisible(anchor)) { finish(true); return; }
+        if (Date.now() - t0 > maxMs) { finish(false); return; }
+        setTimeout(function () { pollVisible(t0, maxMs); }, 60);
+      }
+
+      if (anchor.s === epubState.spineIndex && epubAnchorInfo(anchor)) {
+        scrollToAnchor();
+        pollVisible(Date.now(), 2500);
+        return;
+      }
+
+      // 跨章：先让 epub.js 加载目标章节（从章首开始），再按几何滚到锚点所在页
+      var section = null;
+      try { section = book && book.spine ? book.spine.get(anchor.s) : null; } catch (e) { section = null; }
+      if (!section || !section.href) { resolve(false); return; }
+      var p = null;
+      try { p = r.display(section.href); } catch (e) { p = null; }
+      Promise.resolve(p).then(function () {
+        var t0 = Date.now();
+        (function waitChapter() {
+          if (epubState.spineIndex === anchor.s && epubAnchorInfo(anchor)) {
+            scrollToAnchor();
+            pollVisible(Date.now(), 3000);
+            return;
+          }
+          if (Date.now() - t0 > 8000) { finish(false); return; }
+          setTimeout(waitChapter, 60);
+        })();
+      }, function () { finish(false); });
+    });
+  }
+
+  /** 绝对定位到锚点：已在当前页则立即成功；跨章/跨页时导航并等待落位。 */
+  function ensureAnchorVisible(id, anchorJson) {
+    var anchor = null;
+    try { anchor = typeof anchorJson === 'string' ? JSON.parse(anchorJson) : anchorJson; } catch (e) { anchor = null; }
+    function reply(ok) {
+      call('onAnchorShown', JSON.stringify({ id: id, ok: !!ok }));
+    }
+    if (!anchor) { reply(false); return; }
+    if (isAnchorVisible(anchor)) { reply(true); return; }
+    if (anchor.t === 'epub') {
+      epubEnsureAnchorVisible(anchor).then(reply, function () { reply(false); });
+      return;
+    }
+    if (anchor.t === 'txt') {
+      var ok = false;
+      try { ok = txtEnsureAnchorVisible(anchor); } catch (e) { ok = false; }
+      reply(ok);
+      return;
+    }
+    reply(false);
+  }
+
+  function requestIsAnchorVisible(id, anchorJson) {
+    var anchor = null;
+    try { anchor = typeof anchorJson === 'string' ? JSON.parse(anchorJson) : anchorJson; } catch (e) { anchor = null; }
+    call('onAnchorShown', JSON.stringify({ id: id, ok: isAnchorVisible(anchor) }));
+  }
+
+  /* ---------- 章节朗读单元 ---------- */
+
+  function firstTextNode(el) {
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3 && /\S/.test(n.nodeValue || '')) return n;
+      if (n.nodeType === 1) {
+        var d = firstTextNode(n);
+        if (d) return d;
+      }
+    }
+    return null;
+  }
+
+  function buildEpubUnitsFromDoc(doc, section, ci) {
+    var root = doc && (doc.body || doc.documentElement);
+    var blocks = [];
+    if (root) {
+      try { collectTextBlocks(root, blocks); } catch (e) { blocks = []; }
+    }
+    var units = [];
+    for (var i = 0; i < blocks.length; i++) {
+      var b = blocks[i];
+      var cfi = '';
+      try {
+        var tn = firstTextNode(b.el);
+        var range = doc.createRange();
+        if (tn) {
+          range.setStart(tn, 0);
+          range.setEnd(tn, 0);
+        } else {
+          range.setStart(b.el, 0);
+          range.setEnd(b.el, 0);
+        }
+        cfi = section.cfiFromRange(range);
+      } catch (e) { cfi = ''; }
+      if (!cfi) continue;
+      units.push({
+        text: b.text,
+        anchor: JSON.stringify({ t: 'epub', s: ci, cfi: cfi })
+      });
+    }
+    return units;
+  }
+
+  function epubSectionTitle(section) {
+    try { return chapterOfHref(section && section.href) || ''; } catch (e) { return ''; }
+  }
+
+  /** 不经过渲染，直接读取某一章 XHTML 的文档。 */
+  function loadEpubSectionDoc(book, section) {
+    return new Promise(function (resolve, reject) {
+      var req = book && typeof book.load === 'function' ? book.load.bind(book) : null;
+      var p = null;
+      try {
+        p = req ? req(section.url) : section.load();
+      } catch (e) { reject(e); return; }
+      Promise.resolve(p).then(function (res) {
+        var doc = null;
+        if (res && res.nodeType === 9) doc = res;
+        else if (res && res.ownerDocument) doc = res.ownerDocument;
+        else if (section.document) doc = section.document;
+        resolve(doc || res);
+      }, reject);
+    });
+  }
+
+  function loadEpubUnits(ci, cb) {
+    if (epubUnitsCache[ci]) { cb(epubUnitsCache[ci]); return; }
+    var book = epubState.book;
+    if (!book || !book.spine) { cb(null); return; }
+    var spine = book.spine;
+    if (!(ci >= 0 && ci < spine.length)) { cb(null); return; }
+    var section = null;
+    try { section = spine.get(ci); } catch (e) { section = null; }
+    if (!section) { cb(null); return; }
+    loadEpubSectionDoc(book, section).then(function (doc) {
+      var entry = { title: epubSectionTitle(section), units: buildEpubUnitsFromDoc(doc, section, ci) };
+      epubUnitsCache[ci] = entry;
+      cb(entry);
+    }, function () { cb(null); });
+  }
+
+  function txtChunkUnits(ci) {
+    var raw = null;
+    try { raw = Native && Native.getTxtChunk ? Native.getTxtChunk(ci) : null; } catch (e) { raw = null; }
+    if (!raw) return null;
+    var data = null;
+    try { data = JSON.parse(raw); } catch (e) { return null; }
+    var text = data.text || '';
+    var parts = text.split(/\r?\n/);
+    var off = 0;
+    var units = [];
+    for (var i = 0; i < parts.length; i++) {
+      var t = parts[i];
+      var clean = t.replace(/\s+/g, ' ').trim();
+      if (clean) {
+        units.push({
+          text: clean,
+          anchor: JSON.stringify({ t: 'txt', c: ci, o: off, n: t.length })
+        });
+      }
+      off += t.length + 1;
+    }
+    return { title: data.chapterTitle || '', units: units };
+  }
+
+  function requestChapterUnits(id, chapterIndex) {
+    var ci = Number(chapterIndex);
+    function reply(obj) {
+      call('onChapterUnits', JSON.stringify({
+        id: id,
+        ok: !!obj,
+        chapterIndex: ci,
+        title: obj ? (obj.title || '') : '',
+        units: obj ? (obj.units || []) : []
+      }));
+    }
+    try {
+      if (mode === 'epub') {
+        if (!epubState.book || !epubState.book.spine) { reply(null); return; }
+        if (!(ci >= 0 && ci < epubState.book.spine.length)) { reply(null); return; }
+        loadEpubUnits(ci, reply);
+        return;
+      }
+      if (mode === 'txt') {
+        if (!(ci >= 0 && ci < txtState.chunkCount)) { reply(null); return; }
+        reply(txtChunkUnits(ci));
+        return;
+      }
+    } catch (e) { /* ignore */ }
+    reply(null);
+  }
+
+  function epubFirstVisibleUnit(units) {
+    var win = epubViewWindow();
+    var r = epubState.rendition;
+    if (!units || !units.length) return 0;
+    if (win && win.root && r) {
+      var fallback = -1;
+      for (var i = 0; i < units.length; i++) {
+        var a = null;
+        try { a = JSON.parse(units[i].anchor); } catch (e) { a = null; }
+        if (!a) continue;
+        var range = null;
+        try { range = r.getRange(a.cfi); } catch (e) { range = null; }
+        if (!range || !range.startContainer) continue;
+        var block = blockElementOf(range.startContainer);
+        if (!block || block.ownerDocument !== win.doc) continue;
+        var rect = null;
+        try { rect = block.getBoundingClientRect(); } catch (e) { rect = null; }
+        if (!rect || (rect.width <= 0 && rect.height <= 0)) continue;
+        if (rect.right > win.visLeft + 0.5 && rect.left < win.visRight - 0.5) return i;
+        if (fallback < 0 && rect.left >= win.visRight - 0.5) fallback = i;
+      }
+      if (fallback >= 0) return fallback;
+    }
+    return 0;
+  }
+
+  function txtFirstVisibleUnit(units) {
+    if (!units || !units.length) return 0;
+    var page = txtState.page;
+    for (var i = 0; i < units.length; i++) {
+      var a = null;
+      try { a = JSON.parse(units[i].anchor); } catch (e) { a = null; }
+      if (!a) continue;
+      var startPage = findPageOfChar(a.o || 0);
+      var endPage = findPageOfChar((a.o || 0) + Math.max(0, (a.n || 1) - 1));
+      if (startPage <= page && page <= endPage) return i;
+      if (startPage > page) return i;
+    }
+    return units.length - 1;
+  }
+
+  /** 当前屏幕位置对应的朗读起点（本章第几段）。 */
+  function requestViewStart(id) {
+    function reply(obj) {
+      if (!obj) {
+        call('onViewStart', JSON.stringify({ id: id, ok: false }));
+        return;
+      }
+      call('onViewStart', JSON.stringify({
+        id: id, ok: true,
+        chapterIndex: obj.chapterIndex,
+        unitIndex: obj.unitIndex,
+        title: obj.title || ''
+      }));
+    }
+    try {
+      if (mode === 'epub') {
+        var ci = epubState.spineIndex;
+        if (!(ci >= 0)) { reply(null); return; }
+        loadEpubUnits(ci, function (entry) {
+          if (!entry) { reply(null); return; }
+          reply({ chapterIndex: ci, unitIndex: epubFirstVisibleUnit(entry.units), title: entry.title });
+        });
+        return;
+      }
+      if (mode === 'txt') {
+        var ci2 = txtState.chunkIndex;
+        if (!(ci2 >= 0)) { reply(null); return; }
+        var entry2 = txtChunkUnits(ci2);
+        if (!entry2) { reply(null); return; }
+        reply({ chapterIndex: ci2, unitIndex: txtFirstVisibleUnit(entry2.units), title: entry2.title });
+        return;
+      }
+    } catch (e) { /* ignore */ }
+    reply(null);
+  }
+
+  /* ---------- 朗读高亮（按锚点定位段落节点） ---------- */
+
+  function clearSpeakingAnchor() {
+    if (speakingEl && speakingEl.style) {
+      speakingEl.style.color = speakingEl.__speakPrevColor || '';
+      speakingEl.style.fontWeight = speakingEl.__speakPrevWeight || '';
+      try { delete speakingEl.__speakPrevColor; delete speakingEl.__speakPrevWeight; } catch (e) { /* ignore */ }
+    }
+    speakingEl = null;
+  }
+
+  /** 把当前朗读段落变红；同一段落被切成多句朗读时保持整段红字。 */
+  function setSpeakingAnchor(anchorJson, text) {
+    var anchor = null;
+    try { anchor = typeof anchorJson === 'string' ? JSON.parse(anchorJson) : anchorJson; } catch (e) { anchor = null; }
+    var el = null;
+    if (anchor && anchor.t === 'epub') {
+      var info = epubAnchorInfo(anchor);
+      el = info ? info.el : null;
+    } else if (anchor && anchor.t === 'txt') {
+      if (anchor.c === txtState.chunkIndex && elFlow) {
+        try { el = elFlow.querySelector('p[data-off="' + anchor.o + '"]'); } catch (e) { el = null; }
+      }
+    }
+    if (!el || !el.style) { clearSpeakingAnchor(); return; }
+    if (el === speakingEl) return;
+    clearSpeakingAnchor();
+    speakingEl = el;
+    el.__speakPrevColor = el.style.color;
+    el.__speakPrevWeight = el.style.fontWeight;
+    el.style.color = SPEAK_COLOR;
+    el.style.fontWeight = '600';
   }
 
   function emitReady() {
@@ -1104,9 +1599,12 @@
     goToPercent: goToPercent,
     goToHref: goToHref,
     getProgress: getProgress,
-    getVisibleText: getVisibleText,
-    setSpeakingText: setSpeakingText,
-    clearSpeakingText: clearSpeakingText,
+    requestViewStart: requestViewStart,
+    requestChapterUnits: requestChapterUnits,
+    ensureAnchorVisible: ensureAnchorVisible,
+    requestIsAnchorVisible: requestIsAnchorVisible,
+    setSpeakingAnchor: setSpeakingAnchor,
+    clearSpeakingAnchor: clearSpeakingAnchor,
     getToc: getToc,
     toast: toast
   };

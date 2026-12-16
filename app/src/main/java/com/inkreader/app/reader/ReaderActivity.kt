@@ -35,8 +35,11 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.inkreader.app.InkApp
 import com.inkreader.app.data.db.BookEntity
 import com.inkreader.app.data.db.BookmarkEntity
+import com.inkreader.app.tts.ChapterUnits
 import com.inkreader.app.tts.ReadAloudManager
 import com.inkreader.app.tts.ReadAloudService
+import com.inkreader.app.tts.ReadingUnit
+import com.inkreader.app.tts.ViewStart
 import com.inkreader.app.data.repo.AppThemeMode
 import com.inkreader.app.data.repo.ReaderSettings
 import com.inkreader.app.data.repo.ReaderThemes
@@ -46,6 +49,7 @@ import com.inkreader.app.txt.TxtStore
 import com.inkreader.app.ui.theme.InkTheme
 import com.inkreader.app.ui.theme.Paper
 import com.inkreader.app.ui.theme.resolveDarkTheme
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,12 +57,15 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.FileInputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class ReaderActivity : ComponentActivity() {
 
@@ -266,6 +273,7 @@ class ReaderActivity : ComponentActivity() {
     override fun onDestroy() {
         flushProgress()
         scope.cancel()
+        readAloud.clearHost()
         webView?.let {
             it.removeJavascriptInterface("InkNative")
             it.loadUrl("about:blank")
@@ -323,12 +331,8 @@ class ReaderActivity : ComponentActivity() {
         }
 
         view.addJavascriptInterface(JsBridge(), "InkNative")
-        // 朗读段落高亮：把当前朗读的文本同步到阅读器页面变红
-        readAloud.onSpeakingText = { text ->
-            val arg = if (text == null) "null" else JSONObject.quote(text)
-            js("window.InkReader && window.InkReader.setSpeakingText && " +
-                "window.InkReader.setSpeakingText($arg)")
-        }
+        // 绑定朗读宿主：取章节文本、按段落锚点绝对定位屏幕、按锚点高亮段落
+        bindReadAloudHost()
 
         view.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -602,16 +606,38 @@ class ReaderActivity : ComponentActivity() {
             return TxtStore.chunkJson(book.id, index)
         }
 
-        /** JS 侧把「当前页文本」交给原生朗读（供未来的选中朗读调用）。 */
+        /** 章节朗读单元加载完成。 */
         @JavascriptInterface
-        fun speakVisibleText(json: String) {
+        fun onChapterUnits(json: String) {
             runOnUiThread {
-                runCatching {
-                    val o = JSONObject(json)
-                    val text = o.optString("text", "")
-                    val title = o.optString("title", "")
-                    if (text.isNotBlank()) startReadAloud(text, title)
-                }
+                val o = runCatching { JSONObject(json) }.getOrNull() ?: return@runOnUiThread
+                resolveJs(o.optInt("id", -1), json)
+            }
+        }
+
+        /** 锚点定位 / 锚点可见性查询结果。 */
+        @JavascriptInterface
+        fun onAnchorShown(json: String) {
+            runOnUiThread {
+                val o = runCatching { JSONObject(json) }.getOrNull() ?: return@runOnUiThread
+                resolveJs(o.optInt("id", -1), json)
+            }
+        }
+
+        /** 当前屏幕位置对应的朗读起点。 */
+        @JavascriptInterface
+        fun onViewStart(json: String) {
+            runOnUiThread {
+                val o = runCatching { JSONObject(json) }.getOrNull() ?: return@runOnUiThread
+                resolveJs(o.optInt("id", -1), json)
+            }
+        }
+
+        /** 阅读页可见内容变化（用户翻页/跳转，或引擎自动翻屏）。 */
+        @JavascriptInterface
+        fun onViewChanged() {
+            runOnUiThread {
+                readAloud.onViewChanged()
             }
         }
     }
@@ -790,65 +816,140 @@ class ReaderActivity : ComponentActivity() {
 
     // ---------------- 语音朗读 ----------------
 
-    /** 朗读当前页：从 WebView 抽取可见文本后交给朗读管理器。 */
+    /** 朗读当前页：从当前可见页的第一个自然段开始朗读。 */
     internal fun readCurrentPage() {
-        js(
-            "var d = window.InkReader.getVisibleText();" +
-                "if (d && window.InkNative) window.InkNative.speakVisibleText(d);"
-        )
+        readAloudVisible = true
+        ReadAloudService.start(this)
+        readAloud.startFromView()
     }
-
-    private var lastReadPageText = ""
 
     /**
      * 点击「朗读」按钮：正在朗读（含暂停）时只调出控件面板，不打断；
-     * 没在朗读才从头朗读当前页。
+     * 没在朗读才从当前页开始朗读。
      */
     internal fun onReadAloudButton() {
         openPanel(ReaderPanel.ReadAloud)
         if (!readAloud.isActive) readCurrentPage()
     }
 
-    internal fun startReadAloud(text: String, title: String) {
-        lastReadPageText = text
-        readAloud.start(
-            text = text,
-            title = title.ifBlank { bookState?.title.orEmpty() },
-            nextPage = { nextPageForRead() },
-        )
-        readAloudVisible = true
-        ReadAloudService.start(this)
+    /** 屏幕已离开朗读位置时，跳回正在朗读的那一段。 */
+    internal fun followReadAloud() {
+        readAloud.followCurrent()
     }
 
+    /** 把朗读位置重设到当前屏幕这一页，从本页第一段开始读。 */
+    internal fun readFromThisPage() {
+        readCurrentPage()
+    }
+
+    /** 把阅读引擎的能力绑定给朗读管理器（供其加载章节文本、定位屏幕、高亮段落）。 */
+    private fun bindReadAloudHost() {
+        readAloud.bindHost(
+            loadChapter = { chapterIndex -> loadChapterUnits(chapterIndex) },
+            ensureVisible = { anchor -> ensureAnchorVisible(anchor) },
+            isVisible = { anchor -> queryAnchorVisible(anchor) },
+            viewStart = { requestViewStart() },
+            onHighlight = { anchor, text ->
+                if (anchor == null) {
+                    js(
+                        "window.InkReader && window.InkReader.clearSpeakingAnchor && " +
+                            "window.InkReader.clearSpeakingAnchor()"
+                    )
+                } else {
+                    js(
+                        "window.InkReader && window.InkReader.setSpeakingAnchor && " +
+                            "window.InkReader.setSpeakingAnchor(" +
+                            "${JSONObject.quote(anchor)}, ${JSONObject.quote(text.orEmpty())})"
+                    )
+                }
+            },
+        )
+    }
+
+    /* ---------- 与阅读引擎的异步请求（JS 完成后经 InkNative 回调） ---------- */
+
+    private val pendingJs = ConcurrentHashMap<Int, CancellableContinuation<JSONObject?>>()
+    private val jsReqId = AtomicInteger(0)
+
     /**
-     * 连续朗读用：翻到下一页并返回该页文本。
-     * 翻页在 UI 线程执行，随后用 JS 取当前可见文本；到书尾返回 null。
+     * 发起一次 JS 异步请求：JS 拿到结果后调用对应的 InkNative 回调，回调里按 id 唤醒。
+     * 超时 / 页面不可用返回 null。
      */
-    private suspend fun nextPageForRead(): String? = suspendCancellableCoroutine { cont ->
-        runOnUiThread {
-            val wv = webView
-            if (wv == null) { cont.resume(null); return@runOnUiThread }
-            wv.evaluateJavascript(
-                "(function(){" +
-                    "var moved = window.InkReader.nextPage();" +
-                    "return new Promise(function(resolve){" +
-                    "setTimeout(function(){" +
-                    "var o = JSON.parse(window.InkReader.getVisibleText());" +
-                    "resolve(JSON.stringify({moved:moved, text:o.text||''}));" +
-                    "}, 450);" +
-                    "});" +
-                    "})()"
-            ) { result ->
-                val text = runCatching {
-                    val clean = result.removeSurrounding("\"").replace("\\\"", "\"")
-                    JSONObject(clean).optString("text", "")
-                }.getOrNull().orEmpty()
-                // 翻到书尾时文本不变（或为空），停止连续朗读，避免重复读最后一页
-                val usable = text.takeIf { it.isNotBlank() && it != lastReadPageText }
-                if (usable != null) lastReadPageText = text
-                cont.resume(usable)
+    private suspend fun jsRequest(build: (Int) -> String, timeoutMs: Long = 8000): JSONObject? {
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<JSONObject?> { cont ->
+                runOnUiThread {
+                    val wv = webView
+                    if (wv == null || !readyState) {
+                        if (cont.isActive) cont.resume(null)
+                        return@runOnUiThread
+                    }
+                    val id = jsReqId.incrementAndGet()
+                    pendingJs[id] = cont
+                    cont.invokeOnCancellation { pendingJs.remove(id) }
+                    wv.evaluateJavascript(build(id), null)
+                }
             }
         }
+    }
+
+    private fun resolveJs(id: Int, json: String) {
+        val cont = pendingJs.remove(id) ?: return
+        val o = runCatching { JSONObject(json) }.getOrNull()
+        if (cont.isActive) cont.resume(o)
+    }
+
+    /** 读取某一章的朗读单元（自然段 + 锚点）。返回 null 表示没有这一章（书尾）。 */
+    private suspend fun loadChapterUnits(chapterIndex: Int): ChapterUnits? {
+        val o = jsRequest({ id ->
+            "window.InkReader && window.InkReader.requestChapterUnits ? " +
+                "window.InkReader.requestChapterUnits($id, $chapterIndex) : " +
+                "window.InkNative.onChapterUnits(JSON.stringify({id:$id,ok:false}))"
+        }) ?: return null
+        if (!o.optBoolean("ok", false)) return null
+        val arr = o.optJSONArray("units") ?: JSONArray()
+        val units = ArrayList<ReadingUnit>(arr.length())
+        for (i in 0 until arr.length()) {
+            val u = arr.optJSONObject(i) ?: continue
+            val t = u.optString("text", "")
+            if (t.isNotBlank()) units.add(ReadingUnit(t, u.optString("anchor", "")))
+        }
+        return ChapterUnits(chapterIndex, o.optString("title", ""), units)
+    }
+
+    /** 绝对定位到锚点：已在当前页立即返回 true；跨页/跨章时导航并等落位。 */
+    private suspend fun ensureAnchorVisible(anchor: String): Boolean {
+        val o = jsRequest({ id ->
+            "window.InkReader && window.InkReader.ensureAnchorVisible ? " +
+                "window.InkReader.ensureAnchorVisible($id, ${JSONObject.quote(anchor)}) : " +
+                "window.InkNative.onAnchorShown(JSON.stringify({id:$id,ok:false}))"
+        }, 12000) ?: return false
+        return o.optBoolean("ok", false)
+    }
+
+    /** 查询锚点是否在当前可见页。 */
+    private suspend fun queryAnchorVisible(anchor: String): Boolean {
+        val o = jsRequest({ id ->
+            "window.InkReader && window.InkReader.requestIsAnchorVisible ? " +
+                "window.InkReader.requestIsAnchorVisible($id, ${JSONObject.quote(anchor)}) : " +
+                "window.InkNative.onAnchorShown(JSON.stringify({id:$id,ok:false}))"
+        }, 4000) ?: return false
+        return o.optBoolean("ok", false)
+    }
+
+    /** 取当前屏幕位置对应的朗读起点（本章第几段）。 */
+    private suspend fun requestViewStart(): ViewStart? {
+        val o = jsRequest({ id ->
+            "window.InkReader && window.InkReader.requestViewStart ? " +
+                "window.InkReader.requestViewStart($id) : " +
+                "window.InkNative.onViewStart(JSON.stringify({id:$id,ok:false}))"
+        }) ?: return null
+        if (!o.optBoolean("ok", false)) return null
+        return ViewStart(
+            chapterIndex = o.optInt("chapterIndex", 0),
+            unitIndex = o.optInt("unitIndex", 0),
+            title = o.optString("title", ""),
+        )
     }
 
     internal fun toggleReadAloud() = readAloud.togglePlayPause()

@@ -1,5 +1,6 @@
 package com.inkreader.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -28,7 +29,18 @@ data class BookEntity(
     val syncKey: String,
     val progressPercent: Float = 0f,
     val progressLabel: String = "",
-    val finished: Boolean = false
+    val finished: Boolean = false,
+    /** 所属分组 id；空字符串表示未分组 */
+    @ColumnInfo(defaultValue = "")
+    val groupId: String = ""
+)
+
+/** 书架分组。删除分组时只清空书籍的 groupId，不删除书籍本身。 */
+@Entity(tableName = "book_groups")
+data class BookGroupEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 /** 阅读进度，locator 是 JSON 字符串，由阅读引擎解释。 */

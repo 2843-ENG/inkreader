@@ -3,8 +3,10 @@ package com.inkreader.app.data.repo
 import android.content.Context
 import android.net.Uri
 import com.inkreader.app.data.db.BookEntity
+import com.inkreader.app.data.db.BookGroupEntity
 import com.inkreader.app.data.db.InkDatabase
 import com.inkreader.app.data.db.ProgressEntity
+import androidx.room.withTransaction
 import com.inkreader.app.data.webdav.WebDavAccount
 import com.inkreader.app.data.webdav.WebDavStore
 import com.inkreader.app.txt.TxtStore
@@ -58,6 +60,40 @@ class LibraryRepository(
     fun observeRecent(): Flow<BookEntity?> = db.books().observeRecent()
 
     suspend fun findBook(id: String): BookEntity? = db.books().find(id)
+
+    // ---------------- 分组 ----------------
+
+    fun observeGroups(): Flow<List<BookGroupEntity>> = db.bookGroups().observeAll()
+
+    suspend fun createGroup(name: String): BookGroupEntity = withContext(Dispatchers.IO) {
+        val group = BookGroupEntity(id = UUID.randomUUID().toString(), name = name.trim())
+        db.bookGroups().upsert(group)
+        group
+    }
+
+    suspend fun renameGroup(id: String, name: String) {
+        withContext(Dispatchers.IO) {
+            val existing = db.bookGroups().find(id) ?: return@withContext
+            db.bookGroups().upsert(existing.copy(name = name.trim()))
+        }
+    }
+
+    /** 删除分组：组内书籍回到「未分组」，不删除书。 */
+    suspend fun deleteGroup(id: String) {
+        withContext(Dispatchers.IO) {
+            db.withTransaction {
+                db.books().clearGroup(id)
+                db.bookGroups().delete(id)
+            }
+        }
+    }
+
+    /** 移动书籍到分组；groupId 为空表示移出分组。返回最终生效的 groupId。 */
+    suspend fun setBookGroup(bookId: String, groupId: String): String = withContext(Dispatchers.IO) {
+        val valid = if (groupId.isNotEmpty() && db.bookGroups().find(groupId) == null) "" else groupId
+        db.books().setGroup(bookId, valid)
+        valid
+    }
 
     // ---------------- 导入 ----------------
 
@@ -165,7 +201,9 @@ class LibraryRepository(
             sourcePath = sourcePath,
             syncKey = syncKey,
             progressPercent = existing?.progressPercent ?: 0f,
-            progressLabel = existing?.progressLabel ?: ""
+            progressLabel = existing?.progressLabel ?: "",
+            finished = existing?.finished ?: false,
+            groupId = existing?.groupId ?: ""
         )
         db.books().upsert(book)
         return ImportResult.Success(book, existing != null)
